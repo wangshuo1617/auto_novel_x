@@ -151,6 +151,7 @@ def _run_arc_director_first_volume(loop) -> None:
             previous_volume_summary="",
             volume_num=1,
             review_feedback=feedback_text,
+            target_chapters=loop._target_chapters_for_volume(1),
         )
         volume_result = arc_director.run()
         if not isinstance(volume_result, dict):

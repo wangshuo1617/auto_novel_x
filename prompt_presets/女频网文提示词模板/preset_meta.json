@@ -4,5 +4,6 @@
   "description": "参考晋江女频榜单阅读偏好重构，强调女主成长、关系拉扯、情绪回报与阶段性高光的完整多 agent 提示词模板。",
   "source_preset_id": "default",
   "created_at": "2026-06-07T07:32:24.445927",
-  "updated_at": "2026-06-29T09:57:44.853006"
+  "updated_at": "2026-06-29T09:57:44.853006",
+  "chars_per_chapter": 3300
 }

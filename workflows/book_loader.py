@@ -276,6 +276,7 @@ def _load_volume_plan(loop, book_dir: Path, chapter_files) -> None:
             main_story_goal=loop.main_story_goal,
             previous_volume_summary=loop.previous_volume_summary,
             volume_num=loop.current_volume_num,
+            target_chapters=loop._target_chapters_for_volume(loop.current_volume_num),
         )
         volume_result = arc_director.run()
         if not isinstance(volume_result, dict):

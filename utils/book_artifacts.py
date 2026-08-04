@@ -175,6 +175,54 @@ def resolve_book_genre(world_setting: dict[str, Any] | None) -> str:
     return "网文"
 
 
+DEFAULT_CHAPTERS_PER_VOLUME = 20
+
+
+def plan_book_scale(
+    expected_total_words: int,
+    chars_per_chapter: int,
+    chapters_per_volume: int = DEFAULT_CHAPTERS_PER_VOLUME,
+) -> dict[str, Any]:
+    """按【预期总字数 / 每章字数 / 每卷章数】推算全书规模（纯代码，零 token）。
+
+    返回 {total_chapters, volume_count, chapters_per_volume, per_volume_targets}，
+    其中 per_volume_targets 是每卷目标章数列表（末卷取余数，至少 1 章）。
+    供 arc_director 规划每卷时读取本卷 target_chapters，并写进 volume_plan，
+    使 check_volume_complete 直接读结构化字段、不再靠正则猜。
+    """
+    import math
+
+    cpc = int(chars_per_chapter) if chars_per_chapter else 3000
+    if cpc <= 0:
+        cpc = 3000
+    cpv = int(chapters_per_volume) if chapters_per_volume else DEFAULT_CHAPTERS_PER_VOLUME
+    if cpv <= 0:
+        cpv = DEFAULT_CHAPTERS_PER_VOLUME
+    words = max(int(expected_total_words or 0), 0)
+
+    total_chapters = max(math.ceil(words / cpc), 1) if words else cpv
+    volume_count = max(math.ceil(total_chapters / cpv), 1)
+
+    per_volume_targets: list[int] = []
+    remaining = total_chapters
+    for _ in range(volume_count):
+        take = min(cpv, remaining)
+        per_volume_targets.append(max(take, 1))
+        remaining -= take
+    # 兜底：若因取整有零头未分配（一般不会），补到末卷
+    if remaining > 0 and per_volume_targets:
+        per_volume_targets[-1] += remaining
+
+    return {
+        "total_chapters": total_chapters,
+        "volume_count": volume_count,
+        "chapters_per_volume": cpv,
+        "chars_per_chapter": cpc,
+        "expected_total_words": words,
+        "per_volume_targets": per_volume_targets,
+    }
+
+
 def chapter_display_name(path: str | Path) -> str:
     identity = parse_chapter_identity(path)
     if not identity:

@@ -11,11 +11,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
-from agents import DraftSmith, PlotEngineer
+from agents import DraftSmith, PlotEngineer, WorldArchitect
 from utils.book_artifacts import (
     chapter_display_name,
     detect_book_title,
     infer_main_story_goal_from_world_setting,
+    plan_book_scale,
     list_artifact_paths,
     list_book_dirs,
     list_chapter_files,
@@ -40,6 +41,7 @@ from utils.llm_logging import list_llm_run_logs
 from utils.prompt_presets import (
     DEFAULT_PROMPT_PRESET_ID,
     create_prompt_preset,
+    get_preset_chars_per_chapter,
     get_prompt_preset_view,
     list_prompt_presets,
     save_prompt_preset_meta,
@@ -225,31 +227,76 @@ def get_book_view(book_dir: str | Path) -> dict[str, Any]:
     }
 
 
+def preview_book_concept(
+    human_idea: str,
+    main_story_goal: str,
+    expected_total_words: int,
+    prompt_preset_id: str = DEFAULT_PROMPT_PRESET_ID,
+    log_callback: Callable[[str], None] | None = None,
+) -> ActionResult:
+    """建书第一步（省 token）：只生成 简纲/角色卡/看点/创新点 供作者预览采纳。
+    不落盘、不建书；采纳后再调 create_book_with_initialization 生成完整设定。"""
+    preset = prompt_preset_id or DEFAULT_PROMPT_PRESET_ID
+
+    def _do():
+        with use_prompt_preset(preset):
+            architect = WorldArchitect(
+                trend_analysis={},
+                human_idea=human_idea.strip(),
+                main_story_goal=main_story_goal.strip(),
+                expected_total_words=int(expected_total_words or 0),
+            )
+            concept = architect.run_preview()
+        if not isinstance(concept, dict):
+            raise ValueError("简纲预览必须返回 JSON 对象")
+        return concept
+
+    return _capture_action(_do, message="简纲预览已生成。", log_callback=log_callback)
+
+
 def create_book_with_initialization(
     output_dir: str | Path,
     human_idea: str,
     main_story_goal: str,
+    expected_total_words: int,
     trend_analysis_text: str = "",
     prompt_preset_id: str = DEFAULT_PROMPT_PRESET_ID,
+    adopted_concept: dict[str, Any] | None = None,
     log_callback: Callable[[str], None] | None = None,
 ) -> ActionResult:
     trend_analysis = {}
     if trend_analysis_text.strip():
         trend_analysis = json.loads(trend_analysis_text)
 
+    # 按预设每章字数 + 预期总字数推算全书规模（纯代码，零 token）
+    chars_per_chapter = get_preset_chars_per_chapter(prompt_preset_id)
+    scale = plan_book_scale(int(expected_total_words or 0), chars_per_chapter)
+
+    # 采纳的简纲作为约束并入 human_idea，让完整世界观生成不偏离预览
+    effective_idea = human_idea.strip()
+    if isinstance(adopted_concept, dict) and adopted_concept:
+        effective_idea = _merge_concept_into_idea(effective_idea, adopted_concept)
+
     loop = MainLoop(
         output_dir=str(output_dir),
         trend_analysis=trend_analysis,
-        human_idea=human_idea.strip(),
+        human_idea=effective_idea,
         main_story_goal=main_story_goal.strip(),
         prompt_preset_id=prompt_preset_id,
     )
+    # 先写入书籍规模，使初始化阶段 arc_director 规划第一卷时能读到本卷目标章数
     _save_book_meta(
         loop.book_dir,
         {
             "human_idea": human_idea.strip(),
             "main_story_goal": main_story_goal.strip(),
             "prompt_preset_id": prompt_preset_id,
+            "expected_total_words": scale["expected_total_words"],
+            "chars_per_chapter": scale["chars_per_chapter"],
+            "total_chapters": scale["total_chapters"],
+            "volume_count": scale["volume_count"],
+            "chapters_per_volume": scale["chapters_per_volume"],
+            "per_volume_targets": scale["per_volume_targets"],
             "created_at": datetime.now().isoformat(),
         },
     )
@@ -261,10 +308,45 @@ def create_book_with_initialization(
             "title": detect_book_title(loop.book_dir),
             "main_story_goal": loop.main_story_goal,
             "prompt_preset_id": prompt_preset_id,
+            "scale": scale,
         },
-        message="书籍已创建并完成初始化。",
+        message=(
+            f"书籍已创建并完成初始化。全书约 {scale['total_chapters']} 章 / "
+            f"{scale['volume_count']} 卷（每章约 {scale['chars_per_chapter']} 字）。"
+        ),
         log_callback=log_callback,
     )
+
+
+def _merge_concept_into_idea(human_idea: str, concept: dict[str, Any]) -> str:
+    """把作者已采纳的简纲/角色卡/看点/创新点并入 human_idea，作为完整世界观生成的约束。"""
+    parts = [human_idea] if human_idea else []
+    synopsis = str(concept.get("synopsis", "")).strip()
+    if synopsis:
+        parts.append(f"【已采纳简纲，请严格沿用其起承转合与主线】\n{synopsis}")
+    cards = concept.get("character_cards")
+    if isinstance(cards, list) and cards:
+        lines = []
+        for c in cards:
+            if not isinstance(c, dict):
+                continue
+            name = str(c.get("name", "")).strip()
+            if not name:
+                continue
+            lines.append(
+                f"- {name}（{c.get('role','')}）：{c.get('persona_tag','')}"
+                f"{'；' + str(c.get('background','')) if c.get('background') else ''}"
+            )
+        if lines:
+            parts.append("【已采纳角色卡，请沿用人设】\n" + "\n".join(lines))
+    highlights = str(concept.get("highlights", "")).strip()
+    if highlights:
+        parts.append(f"【已采纳看点】{highlights}")
+    innovation = str(concept.get("innovation_point", "")).strip()
+    if innovation:
+        parts.append(f"【已采纳创新点】{innovation}")
+    return "\n\n".join(parts)
+
 
 
 def run_book_action(
@@ -718,6 +800,9 @@ def _regenerate_chapter_markdown(book_path: Path, relative_path: str, prompt_pre
     chapter_title = f"第{chapter_num}章"
 
     with use_prompt_preset(prompt_preset_id):
+        from utils.prompt_presets import get_preset_chars_per_chapter
+        target_chars = get_preset_chars_per_chapter()
+        word_floor = int(target_chars * 0.9)
         for attempt in range(3):
             rewrite_feedback = ""
             if last_review and attempt > 0:
@@ -748,11 +833,11 @@ def _regenerate_chapter_markdown(book_path: Path, relative_path: str, prompt_pre
             ) or {"decision": "PASS", "score": 3}
             score = _coerce_int(last_review.get("score", 3), 3)
             char_count = sum(1 for c in raw_text if not c.isspace())
-            if is_review_passed(last_review) and char_count >= 2800:
+            if is_review_passed(last_review) and char_count >= word_floor:
                 print(f"✓ 章节审核通过 (评分: {score}/5, 字数≈{char_count})")
                 break
-            if char_count < 2800 and attempt < 2:
-                wc_note = f"\n字数不足（当前约{char_count}字），请将正文扩充至3000-3300字。"
+            if char_count < word_floor and attempt < 2:
+                wc_note = f"\n字数不足（当前约{char_count}字），请将正文扩充至{target_chars}字左右。"
                 rewrite_feedback = "\n".join(last_review.get("improvement_suggestions", [])) + wc_note
                 # skip the outer rewrite_feedback assignment next iteration
                 last_review = {}

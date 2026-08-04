@@ -114,23 +114,7 @@ class MainLoop:
 
     def check_volume_complete(self) -> bool:
         """检查当前卷是否完成（基于章数硬边界，避免与 plot_arc 批次错位）。"""
-        # 从 volume_plan 读取目标章数，默认20章
-        target_chapters = 20
-        if self.volume_plan:
-            roadmap = self.volume_plan.get("roadmap", [])
-            if roadmap:
-                # 从 roadmap 最后一个阶段的章节范围推算目标章数
-                # 如 "Climax (约16-20章)" → 目标20章
-                last_stage = roadmap[-1].get("stage", "")
-                import re
-                match = re.search(r'约?\d+-(\d+)章', last_stage)
-                if match:
-                    target_chapters = int(match.group(1))
-
-            # 也支持 volume_plan 直接指定 target_chapters 字段
-            if "target_chapters" in self.volume_plan:
-                target_chapters = self.volume_plan["target_chapters"]
-
+        target_chapters = self._resolve_volume_target_chapters()
         complete = self.current_chapter_num >= target_chapters
 
         if complete:
@@ -139,6 +123,61 @@ class MainLoop:
             print(f"当前卷进度：{self.current_chapter_num}/{target_chapters} 章")
 
         return complete
+
+    def _resolve_volume_target_chapters(self, default_target: int = 20) -> int:
+        """推算当前卷的目标章数。
+
+        优先级：
+        1. volume_plan 显式的结构化 target_chapters 字段；
+        2. roadmap 各阶段的「约N-M章」区间，自动识别两种历史写法：
+             - 累计章号，如 "Setup(约1-5章)…Climax(约16-20章)"：区间从 1 起、
+               依次衔接（首尾相接、单调递增）→ 卷末 = 最后一段的上限（20）；
+             - 阶段长度，如 "阶段一…(约5-6章)…阶段四…(约3-5章)"：区间不衔接/重叠
+               → 卷末 = 各阶段长度（取每段上限）之和。
+           旧逻辑「只取最后一段数字」对阶段长度写法会把 3-5 误判成卷末第5章，
+           导致提前翻卷；这里按写法分别处理，避免该错位。
+        3. 都拿不到时回退 default_target（20 章）。
+        """
+        if not self.volume_plan:
+            return default_target
+
+        explicit = self.volume_plan.get("target_chapters")
+        if isinstance(explicit, int) and explicit > 0:
+            return explicit
+
+        roadmap = self.volume_plan.get("roadmap", []) or []
+        if not roadmap:
+            return default_target
+
+        import re
+        ranges: list[tuple[int, int]] = []
+        for stage in roadmap:
+            stage_text = stage.get("stage", "") if isinstance(stage, dict) else str(stage)
+            m = re.search(r"约?\s*(\d+)\s*[-~至到]\s*(\d+)\s*章", stage_text)
+            if m:
+                lo, hi = int(m.group(1)), int(m.group(2))
+                ranges.append((lo, hi) if hi >= lo else (hi, lo))
+                continue
+            m2 = re.search(r"约?\s*(\d+)\s*章", stage_text)
+            if m2:
+                n = int(m2.group(1))
+                ranges.append((n, n))
+
+        if not ranges:
+            return default_target
+
+        # 判断是否为「累计章号」写法：从 1 起、各段首尾相接（允许±1 容差）、单调递增
+        is_cumulative = ranges[0][0] <= 2
+        if is_cumulative:
+            for prev, cur in zip(ranges, ranges[1:]):
+                if cur[0] < prev[1] or cur[0] - prev[1] > 2:
+                    is_cumulative = False
+                    break
+
+        if is_cumulative:
+            return max(hi for _, hi in ranges)
+        # 阶段长度写法：累加每段上限
+        return sum(hi for _, hi in ranges)
 
     def start_new_volume(self) -> None:
         """开始新的一卷：委托给 phase_new_volume 执行。"""
@@ -199,6 +238,24 @@ class MainLoop:
         if isinstance(meta, dict):
             return str(meta.get("prompt_preset_id") or DEFAULT_PROMPT_PRESET_ID)
         return DEFAULT_PROMPT_PRESET_ID
+
+    def _target_chapters_for_volume(self, volume_num: int) -> int:
+        """读取某一卷的目标章数（来自建书时 plan_book_scale 写入 book_meta 的 per_volume_targets）。
+        缺失时回退 chapters_per_volume；再缺则 0（表示未指定，由 ArcDirector 按平台惯例决定）。"""
+        meta = load_json_file(self.book_dir / "book_meta.json", {})
+        if not isinstance(meta, dict):
+            return 0
+        targets = meta.get("per_volume_targets")
+        if isinstance(targets, list) and 1 <= volume_num <= len(targets):
+            try:
+                return int(targets[volume_num - 1])
+            except (TypeError, ValueError):
+                pass
+        cpv = meta.get("chapters_per_volume")
+        try:
+            return int(cpv) if cpv else 0
+        except (TypeError, ValueError):
+            return 0
 
 
 if __name__ == "__main__":

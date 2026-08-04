@@ -15,6 +15,7 @@ if str(project_root) not in sys.path:
 from config import GEMINI_API_KEY
 from frontend.services import (
     create_book_with_initialization,
+    preview_book_concept,
     create_prompt_preset_copy,
     create_short_story_outline,
     delete_book,
@@ -146,46 +147,143 @@ def _render_novel_mode(output_dir: str, live_log_placeholder) -> None:
 
 
 def _render_create_book_form(output_dir: str, live_log_placeholder, prompt_presets: list[dict[str, Any]]) -> None:
+    concept_key = "pending_book_concept"
+    inputs_key = "pending_book_inputs"
     with st.sidebar.expander("新建书籍", expanded=False):
         prompt_options = [preset["id"] for preset in prompt_presets]
         with st.form("create-book-form", clear_on_submit=False):
             human_idea = st.text_area("核心创意", height=140, placeholder="主角设定、题材组合、卖点……")
             main_story_goal = st.text_input("全书目标", placeholder="例如：成仙、复仇、建立宗门")
-            trend_analysis = st.text_area("趋势分析 JSON（可选）", height=120)
+            expected_total_words = st.number_input(
+                "预期总字数（必填）", min_value=30000, max_value=3000000, value=500000, step=10000,
+                help="用于推算全书章数/卷数：章数 = 总字数 ÷ 每章字数（每章字数由所选预设决定，番茄2800/晋江3300）",
+            )
+            trend_analysis = st.text_area("趋势分析 JSON（可选）", height=100)
             prompt_preset_id = st.selectbox(
                 "Prompt 预设",
                 options=prompt_options,
                 index=_default_prompt_preset_index(prompt_options),
                 format_func=lambda value: _prompt_preset_label(value, prompt_presets),
             )
-            submitted = st.form_submit_button("创建并初始化", disabled=not GEMINI_API_KEY)
+            preview_submitted = st.form_submit_button("① 预览简纲", disabled=not GEMINI_API_KEY)
 
-        if submitted:
-            try:
-                result = _run_live_action(
-                    live_log_placeholder,
-                    heading="正在初始化书籍...",
-                    runner=lambda log_callback: create_book_with_initialization(
-                        output_dir=output_dir,
-                        human_idea=human_idea,
-                        main_story_goal=main_story_goal,
-                        trend_analysis_text=trend_analysis,
-                        prompt_preset_id=prompt_preset_id,
-                        log_callback=log_callback,
-                    ),
-                )
-            except Exception as exc:
-                _set_last_action(
-                    kind="error",
-                    message=str(exc),
-                    logs=traceback.format_exc(),
-                )
+        if preview_submitted:
+            if not human_idea.strip():
+                st.warning("请填写核心创意。")
+            elif not expected_total_words or int(expected_total_words) <= 0:
+                st.warning("请填写预期总字数。")
             else:
-                _set_last_action_result(result)
-                payload = result.payload or {}
-                if payload.get("book_dir"):
-                    st.session_state["selected_book_path"] = payload["book_dir"]
+                try:
+                    result = _run_live_action(
+                        live_log_placeholder,
+                        heading="正在生成简纲预览...",
+                        runner=lambda log_callback: preview_book_concept(
+                            human_idea=human_idea,
+                            main_story_goal=main_story_goal,
+                            expected_total_words=int(expected_total_words),
+                            prompt_preset_id=prompt_preset_id,
+                            log_callback=log_callback,
+                        ),
+                    )
+                except Exception as exc:
+                    _set_last_action(kind="error", message=str(exc), logs=traceback.format_exc())
+                else:
+                    if result.success and isinstance(result.payload, dict):
+                        st.session_state[concept_key] = result.payload
+                        st.session_state[inputs_key] = {
+                            "human_idea": human_idea,
+                            "main_story_goal": main_story_goal,
+                            "expected_total_words": int(expected_total_words),
+                            "trend_analysis": trend_analysis,
+                            "prompt_preset_id": prompt_preset_id,
+                        }
+                    else:
+                        _set_last_action_result(result)
                 st.rerun()
+
+        # ── 简纲预览 + 采纳/重来/放弃 ──────────────────────────────
+        if concept_key in st.session_state:
+            _render_book_concept_preview(output_dir, live_log_placeholder, concept_key, inputs_key)
+
+
+def _render_book_concept_preview(output_dir: str, live_log_placeholder, concept_key: str, inputs_key: str) -> None:
+    concept = st.session_state.get(concept_key) or {}
+    inputs = st.session_state.get(inputs_key) or {}
+    st.markdown("##### 简纲预览（采纳后再生成完整设定）")
+    if concept.get("synopsis"):
+        st.caption("**简纲**")
+        st.write(concept["synopsis"])
+    cards = concept.get("character_cards")
+    if isinstance(cards, list) and cards:
+        st.caption("**角色卡**")
+        for c in cards:
+            if isinstance(c, dict) and c.get("name"):
+                st.markdown(f"- **{c.get('name')}**（{c.get('role','')}）：{c.get('persona_tag','')}"
+                            + (f" — {c.get('background','')}" if c.get("background") else ""))
+    if concept.get("highlights"):
+        st.caption("**看点**")
+        st.write(concept["highlights"])
+    if concept.get("innovation_point"):
+        st.caption("**创新点**")
+        st.write(concept["innovation_point"])
+
+    c1, c2 = st.columns(2)
+    if c1.button("② 采纳并生成完整设定", key="btn-adopt-concept", type="primary", disabled=not GEMINI_API_KEY):
+        try:
+            result = _run_live_action(
+                live_log_placeholder,
+                heading="正在按简纲生成完整设定与第一卷...",
+                runner=lambda log_callback: create_book_with_initialization(
+                    output_dir=output_dir,
+                    human_idea=inputs.get("human_idea", ""),
+                    main_story_goal=inputs.get("main_story_goal", ""),
+                    expected_total_words=int(inputs.get("expected_total_words", 0)),
+                    trend_analysis_text=inputs.get("trend_analysis", ""),
+                    prompt_preset_id=inputs.get("prompt_preset_id", ""),
+                    adopted_concept=concept,
+                    log_callback=log_callback,
+                ),
+            )
+        except Exception as exc:
+            _set_last_action(kind="error", message=str(exc), logs=traceback.format_exc())
+        else:
+            _set_last_action_result(result)
+            payload = result.payload or {}
+            if payload.get("book_dir"):
+                st.session_state["selected_book_path"] = payload["book_dir"]
+            st.session_state.pop(concept_key, None)
+            st.session_state.pop(inputs_key, None)
+        st.rerun()
+    if c2.button("重新预览简纲", key="btn-repreview-concept", disabled=not GEMINI_API_KEY):
+        _rerun_book_concept_preview(live_log_placeholder, concept_key, inputs_key)
+    if st.button("放弃", key="btn-discard-concept"):
+        st.session_state.pop(concept_key, None)
+        st.session_state.pop(inputs_key, None)
+        st.rerun()
+
+
+def _rerun_book_concept_preview(live_log_placeholder, concept_key: str, inputs_key: str) -> None:
+    inputs = st.session_state.get(inputs_key) or {}
+    try:
+        result = _run_live_action(
+            live_log_placeholder,
+            heading="正在重新生成简纲预览...",
+            runner=lambda log_callback: preview_book_concept(
+                human_idea=inputs.get("human_idea", ""),
+                main_story_goal=inputs.get("main_story_goal", ""),
+                expected_total_words=int(inputs.get("expected_total_words", 0)),
+                prompt_preset_id=inputs.get("prompt_preset_id", ""),
+                log_callback=log_callback,
+            ),
+        )
+    except Exception as exc:
+        _set_last_action(kind="error", message=str(exc), logs=traceback.format_exc())
+    else:
+        if result.success and isinstance(result.payload, dict):
+            st.session_state[concept_key] = result.payload
+        else:
+            _set_last_action_result(result)
+    st.rerun()
 
 
 def _render_prompt_editor_button() -> None:

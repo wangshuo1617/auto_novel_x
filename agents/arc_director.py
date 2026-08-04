@@ -23,6 +23,7 @@ class ArcDirector:
         previous_volume_summary: str,
         volume_num: int,
         review_feedback: str = "",
+        target_chapters: int = 0,
     ):
         self.world_setting = world_setting
         self.db_state = db_state
@@ -30,6 +31,7 @@ class ArcDirector:
         self.previous_volume_summary = previous_volume_summary
         self.volume_num = volume_num
         self.review_feedback = review_feedback
+        self.target_chapters = int(target_chapters or 0)
 
         self.system_prompt = load_prompt_config("arc_director_prompt", "system")
         prepare_data = {
@@ -38,6 +40,7 @@ class ArcDirector:
             "main_story_goal": self.main_story_goal,
             "previous_volume_summary": self.previous_volume_summary,
             "volume_num": self.volume_num,
+            "target_chapters": self.target_chapters or "（未指定，按平台惯例20-25章）",
             "review_feedback": self.review_feedback,
         }
         self.user_prompt = load_prompt_config("arc_director_prompt", "user", **prepare_data)
@@ -45,4 +48,7 @@ class ArcDirector:
 
     def run(self) -> dict:
         response = gemini_client(self.system_prompt, self.user_prompt, self.schema)
+        # 目标章数以代码推算为准，强制回填，避免依赖模型是否照抄
+        if isinstance(response, dict) and self.target_chapters > 0:
+            response["target_chapters"] = self.target_chapters
         return response

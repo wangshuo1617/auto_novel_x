@@ -75,6 +75,7 @@ def run_new_volume(loop) -> None:
             previous_volume_summary=loop.previous_volume_summary,
             volume_num=loop.current_volume_num,
             review_feedback=feedback_text,
+            target_chapters=loop._target_chapters_for_volume(loop.current_volume_num),
         )
         volume_result = arc_director.run()
         if not isinstance(volume_result, dict):

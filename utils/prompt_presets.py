@@ -245,20 +245,40 @@ def _iter_template_paths(preset_id: str):
     return sorted(path for path in preset_dir.glob("*_prompt.json"))
 
 
+DEFAULT_CHARS_PER_CHAPTER = 3000
+
+
 def _load_preset_meta(preset_id: str) -> dict[str, Any]:
     normalized_id = normalize_prompt_preset_id(preset_id)
     meta = load_json_file(_preset_dir(normalized_id) / PRESET_META_FILE, {})
     if not isinstance(meta, dict):
         meta = {}
 
+    raw_cpc = meta.get("chars_per_chapter")
+    try:
+        chars_per_chapter = int(raw_cpc) if raw_cpc else DEFAULT_CHARS_PER_CHAPTER
+    except (TypeError, ValueError):
+        chars_per_chapter = DEFAULT_CHARS_PER_CHAPTER
+    if chars_per_chapter <= 0:
+        chars_per_chapter = DEFAULT_CHARS_PER_CHAPTER
+
     return {
         "id": normalized_id,
         "name": meta.get("name") or ("默认 Prompt" if normalized_id == DEFAULT_PROMPT_PRESET_ID else normalized_id),
         "description": meta.get("description", ""),
         "source_preset_id": meta.get("source_preset_id", ""),
+        "chars_per_chapter": chars_per_chapter,
         "created_at": meta.get("created_at", ""),
         "updated_at": meta.get("updated_at", ""),
     }
+
+
+def get_preset_chars_per_chapter(preset_id: str | None = None) -> int:
+    """读取某预设的「每章目标字数」（番茄2800/晋江3300/默认3000）。
+    preset_id 省略时用当前激活预设。供正文生成、字数底线、扩写目标统一取值，替代散落硬编码。"""
+    resolved = preset_id or get_active_prompt_preset_id()
+    return _load_preset_meta(resolved).get("chars_per_chapter", DEFAULT_CHARS_PER_CHAPTER)
+
 
 
 def _touch_preset_meta(preset_id: str) -> None:

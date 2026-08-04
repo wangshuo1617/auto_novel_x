@@ -51,8 +51,9 @@ class DraftSmith:
         # Normalize plot_points: ensure each beat has a suggested_expansion
         normalized = []
         raw_plot_points = self.plot_data.get("plot_points", [])
-        # Target total chapter words; try to hit midpoint of prompt goal
-        CHAPTER_TARGET = 3200
+        # 每章目标字数：按当前激活预设读取（番茄2800/晋江3300/默认3000），不再硬编码
+        from utils.prompt_presets import get_preset_chars_per_chapter
+        CHAPTER_TARGET = get_preset_chars_per_chapter()
 
         # First pass: collect explicit suggestions and count beats
         explicit_total = 0

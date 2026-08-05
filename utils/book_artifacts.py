@@ -135,8 +135,12 @@ def list_artifact_paths(book_dir: str | Path) -> list[str]:
 
 def detect_book_title(book_dir: str | Path) -> str:
     world_setting = load_json_file(Path(book_dir) / "world_setting.json", {})
-    business = world_setting.get("business_analysis", {}) if isinstance(world_setting, dict) else {}
-    title = business.get("book_title", "")
+    if not isinstance(world_setting, dict):
+        return Path(book_dir).name
+    # 容错：番茄把书名放在顶层 commercial_packaging，default 放在 business_analysis
+    cp = world_setting.get("commercial_packaging", {}) or {}
+    business = world_setting.get("business_analysis", {}) or {}
+    title = (cp.get("book_title") or business.get("book_title") or "").strip()
     return title or Path(book_dir).name
 
 
@@ -221,6 +225,25 @@ def plan_book_scale(
         "expected_total_words": words,
         "per_volume_targets": per_volume_targets,
     }
+
+
+def volume_count_from_outline(world_setting: dict[str, Any] | None) -> int:
+    """从 world_architect 产出的 outline.volumes 数量提取全书卷数。
+
+    卷数由 world_architect 依据剧情/感情线自然大段落决定（1-6 卷）；每卷具体章数
+    不在此步定死，而由 arc_director 规划该卷时按 roadmap 阶段自然算出。
+    找不到有效卷列表时返回 0（调用方回退默认逻辑）。
+    """
+    if not isinstance(world_setting, dict):
+        return 0
+    ns = world_setting.get("novel_setting")
+    outline = (ns or {}).get("outline") if isinstance(ns, dict) else None
+    if not isinstance(outline, dict):
+        outline = world_setting.get("outline") if isinstance(world_setting.get("outline"), dict) else {}
+    volumes = outline.get("volumes") if isinstance(outline, dict) else None
+    if not isinstance(volumes, list) or not volumes:
+        return 0
+    return len([v for v in volumes if isinstance(v, dict)])
 
 
 def chapter_display_name(path: str | Path) -> str:

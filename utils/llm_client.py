@@ -17,6 +17,18 @@ _GEMINI_HTTP_TIMEOUT_MS = int(os.getenv("GEMINI_HTTP_TIMEOUT_MS", "300000"))
 _GEMINI_MAX_RETRIES = max(1, int(os.getenv("GEMINI_MAX_RETRIES", "5")))
 _GEMINI_RETRY_DELAY_SECONDS = float(os.getenv("GEMINI_RETRY_DELAY_SECONDS", "3"))
 
+# 创作类内容（网文含复仇/反派伏诛/商战等常规冲突词）不应被默认安全阈值误杀，
+# 将可配置的文本安全类目统一放到最宽松，避免正常剧情触发 block。
+_SAFETY_SETTINGS = [
+    types.SafetySetting(category=cat, threshold=types.HarmBlockThreshold.BLOCK_NONE)
+    for cat in (
+        types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+        types.HarmCategory.HARM_CATEGORY_HARASSMENT,
+        types.HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+        types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+    )
+]
+
 
 def _get_client():
   global _client
@@ -127,17 +139,72 @@ def _is_retryable_llm_error(exc: Exception) -> bool:
     "502",
     "503",
     "504",
+    # 空响应/安全拦截：生成有随机性，重试常能通过（safety_settings 已放宽仍偶发）
+    "no structured payload",
+    "block_reason",
+    "prohibited_content",
+    "safety",
+    "recitation",
   )
   return any(marker in message for marker in retryable_markers)
 
+def _example_value_to_schema(value: Any) -> dict:
+  """把「示例值」递归转成合法 JSON Schema 片段。
+  字符串→{type:string,description:原文}；整数/浮点/布尔→对应 type；
+  列表→{type:array,items:第一个元素的 schema}；字典→{type:object,properties:...}。"""
+  if isinstance(value, bool):
+    return {"type": "boolean"}
+  if isinstance(value, int):
+    return {"type": "integer"}
+  if isinstance(value, float):
+    return {"type": "number"}
+  if isinstance(value, str):
+    schema: dict[str, Any] = {"type": "string"}
+    if value:
+      schema["description"] = value
+    return schema
+  if isinstance(value, list):
+    item_schema = _example_value_to_schema(value[0]) if value else {"type": "string"}
+    return {"type": "array", "items": item_schema}
+  if isinstance(value, dict):
+    props = {k: _example_value_to_schema(v) for k, v in value.items()}
+    out: dict[str, Any] = {"type": "object", "properties": props}
+    if props:
+      out["required"] = list(props.keys())
+    return out
+  return {"type": "string"}
+
+
+def _is_valid_json_schema(schema: Any) -> bool:
+  """粗判是否已是合法 JSON Schema（带 type，或 object 带 properties）。"""
+  if not isinstance(schema, dict):
+    return False
+  if "type" in schema:
+    return True
+  if "properties" in schema and isinstance(schema.get("properties"), dict):
+    return True
+  return False
+
+
+def _normalize_response_schema(schema: Any) -> Any:
+  """兼容历史「示例形状」的 schema（顶层直接是分组键、无 type/properties）：
+  自动转成合法 JSON Schema。已是合法 schema 时原样返回。"""
+  if not isinstance(schema, dict) or _is_valid_json_schema(schema):
+    return schema
+  # 顶层是"分组键→示例值"，按示例整体转 object schema
+  return _example_value_to_schema(schema)
+
+
 def gemini_client(system_prompt: str, user_prompt: str, response_schema: dict,temperature: float = 0.7) -> str:
   model = "gemini-3.1-pro-preview"
+  response_schema = _normalize_response_schema(response_schema)
   started_at = datetime.now().isoformat(timespec="seconds")
   started_monotonic = time.monotonic()
   config = types.GenerateContentConfig(
         system_instruction=system_prompt,
         response_schema=response_schema,
         temperature=temperature,
+        safety_settings=_SAFETY_SETTINGS,
         http_options=types.HttpOptions(timeout=_GEMINI_HTTP_TIMEOUT_MS),
     )
   last_exc = None
@@ -207,6 +274,7 @@ def gemini_translate(
   config = types.GenerateContentConfig(
         system_instruction=system_prompt,
         temperature=temperature,
+        safety_settings=_SAFETY_SETTINGS,
         http_options=types.HttpOptions(timeout=_GEMINI_HTTP_TIMEOUT_MS),
     )
   last_exc = None

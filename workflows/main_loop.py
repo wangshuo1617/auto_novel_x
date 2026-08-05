@@ -26,7 +26,7 @@ from workflows.phase_new_volume import run_new_volume
 from agents.trend_scout import TrendScout
 from utils.book_artifacts import load_json_file
 from utils.llm_logging import use_llm_log_context
-from utils.prompt_presets import DEFAULT_PROMPT_PRESET_ID, use_prompt_preset
+from utils.prompt_presets import DEFAULT_PROMPT_PRESET_ID, use_prompt_preset, use_book_chars_per_chapter
 from utils.story_context import completed_roadmap_stage_indexes, empty_story_memory
 
 class MainLoop:
@@ -106,11 +106,34 @@ class MainLoop:
 
     def generate_chapter(self, outline_override: str = "") -> Dict[str, Any]:
         """阶段2–4: 生成单章内容。outline_override 为用户审定的细化大纲，非空时作为首要创作指导。"""
-        with use_prompt_preset(self.prompt_preset_id), use_llm_log_context(
+        with use_prompt_preset(self.prompt_preset_id), use_book_chars_per_chapter(
+            self._book_chars_per_chapter()
+        ), use_llm_log_context(
             self.book_dir,
             f"generate_chapter_v{self.current_volume_num}_c{self.current_chapter_num}_g{self.current_global_chapter_num}",
         ):
             return run_chapter_generation(self, outline_override=outline_override)
+
+    def _book_chars_per_chapter(self) -> int:
+        """读取本书 book_meta 里手填的每章字数（建书时用户填写）；缺失返回 0（回退预设）。"""
+        meta = load_json_file(self.book_dir / "book_meta.json", {})
+        if not isinstance(meta, dict):
+            return 0
+        try:
+            return int(meta.get("chars_per_chapter") or 0)
+        except (TypeError, ValueError):
+            return 0
+
+    def _book_total_chapters(self) -> int:
+        """读取本书 book_meta 里的全书总章数（由 plan_book_scale 按篇幅推算）；缺失返回 0。
+        供 world_architect 作为分卷的章数预算。"""
+        meta = load_json_file(self.book_dir / "book_meta.json", {})
+        if not isinstance(meta, dict):
+            return 0
+        try:
+            return int(meta.get("total_chapters") or 0)
+        except (TypeError, ValueError):
+            return 0
 
     def check_volume_complete(self) -> bool:
         """检查当前卷是否完成（基于章数硬边界，避免与 plot_arc 批次错位）。"""

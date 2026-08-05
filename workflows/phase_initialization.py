@@ -6,8 +6,36 @@
 import json
 
 from agents import ArcDirector, ElementDesigner, WorldArchitect
-from utils.book_artifacts import infer_main_story_goal_from_world_setting, resolve_book_genre
+from utils.book_artifacts import (
+    infer_main_story_goal_from_world_setting,
+    load_json_file,
+    volume_count_from_outline,
+    resolve_book_genre,
+    write_json_file,
+)
 from workflows.review_utils import is_review_passed, run_reader_review
+
+
+def _apply_outline_volume_targets(loop) -> None:
+    """把 world_architect 按剧情/感情线自然划分的卷数写入 book_meta，并清空机械等分的
+    per_volume_targets——每卷具体章数不在此定死，改由 arc_director 规划该卷时按 roadmap
+    阶段自然算出，避免出现"一卷强塞上百章"的失真分配。"""
+    vol_count = volume_count_from_outline(loop.world_setting)
+    meta_path = loop.book_dir / "book_meta.json"
+    meta = load_json_file(meta_path, {})
+    if not isinstance(meta, dict):
+        meta = {}
+    if vol_count > 0:
+        meta["volume_count"] = vol_count
+    # 清空机械等分结果，让 arc_director 逐卷决定章数（check_volume_complete 读 volume_plan.target_chapters）
+    meta["per_volume_targets"] = []
+    write_json_file(meta_path, meta)
+    if vol_count > 0:
+        print(f"✓ 已按剧情大纲划分为 {vol_count} 卷；每卷章数由分卷导演逐卷按剧情规划")
+    else:
+        print("⚠ 大纲未提供分卷，卷数由生成过程按剧情推进决定")
+
+
 
 
 def run_initialization(loop) -> None:
@@ -35,7 +63,11 @@ def _run_world_architect(loop) -> None:
     review_data = {}
     feedback_text = ""
     for attempt in range(3):
-        world_architect = WorldArchitect(loop.trend_analysis, loop.human_idea, review_feedback=feedback_text)
+        world_architect = WorldArchitect(
+            loop.trend_analysis, loop.human_idea, review_feedback=feedback_text,
+            main_story_goal=loop.main_story_goal,
+            expected_total_chapters=loop._book_total_chapters(),
+        )
         world_result = world_architect.run()
         review_data = run_reader_review(
             review_stage="world_setting",
@@ -60,6 +92,10 @@ def _run_world_architect(loop) -> None:
     with open(world_json_file, "w", encoding="utf-8") as f:
         json.dump(loop.world_setting, f, ensure_ascii=False, indent=2)
     print(f"✓ 世界观已保存（JSON格式）: {world_json_file}")
+
+    # 用 world_architect 按剧情/感情线划分的卷章数覆盖机械等分的 per_volume_targets，
+    # 使卷边界由剧情自然节点决定，而非每20章硬切。
+    _apply_outline_volume_targets(loop)
 
     if not str(loop.main_story_goal).strip():
         loop.main_story_goal = infer_main_story_goal_from_world_setting(loop.world_setting)

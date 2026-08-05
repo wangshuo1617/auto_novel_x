@@ -84,7 +84,7 @@ def _render_novel_mode(output_dir: str, live_log_placeholder) -> None:
     _render_create_book_form(output_dir, live_log_placeholder, prompt_presets)
 
     if not books:
-        st.info("还没有检测到书籍目录。先在左侧创建一本新书。")
+        st.info("还没有检测到书籍目录。展开上方「➕ 新建书籍」创建一本新书。")
         _render_last_action()
         _maybe_render_prompt_editor_dialog(None, None, prompt_presets)
         return
@@ -149,14 +149,21 @@ def _render_novel_mode(output_dir: str, live_log_placeholder) -> None:
 def _render_create_book_form(output_dir: str, live_log_placeholder, prompt_presets: list[dict[str, Any]]) -> None:
     concept_key = "pending_book_concept"
     inputs_key = "pending_book_inputs"
-    with st.sidebar.expander("新建书籍", expanded=False):
+    # 有待采纳的简纲时强制展开，否则预览+采纳按钮会藏在折叠的 expander 里
+    expand_form = concept_key in st.session_state
+    with st.expander("➕ 新建书籍", expanded=expand_form):
         prompt_options = [preset["id"] for preset in prompt_presets]
         with st.form("create-book-form", clear_on_submit=False):
             human_idea = st.text_area("核心创意", height=140, placeholder="主角设定、题材组合、卖点……")
             main_story_goal = st.text_input("全书目标", placeholder="例如：成仙、复仇、建立宗门")
             expected_total_words = st.number_input(
                 "预期总字数（必填）", min_value=30000, max_value=3000000, value=500000, step=10000,
-                help="用于推算全书章数/卷数：章数 = 总字数 ÷ 每章字数（每章字数由所选预设决定，番茄2800/晋江3300）",
+                help="用于推算全书章数/卷数：章数 = 总字数 ÷ 每章最低字数",
+            )
+            chars_per_chapter = st.number_input(
+                "每章最低字数（必填）", min_value=1000, max_value=10000,
+                value=_default_chars_per_chapter(prompt_presets), step=100,
+                help="每章目标/下限字数。番茄建议2800、晋江建议3300。系统据此算章数（总字数÷本值）并作为正文字数下限。",
             )
             trend_analysis = st.text_area("趋势分析 JSON（可选）", height=100)
             prompt_preset_id = st.selectbox(
@@ -172,6 +179,8 @@ def _render_create_book_form(output_dir: str, live_log_placeholder, prompt_prese
                 st.warning("请填写核心创意。")
             elif not expected_total_words or int(expected_total_words) <= 0:
                 st.warning("请填写预期总字数。")
+            elif not chars_per_chapter or int(chars_per_chapter) <= 0:
+                st.warning("请填写每章最低字数。")
             else:
                 try:
                     result = _run_live_action(
@@ -194,6 +203,7 @@ def _render_create_book_form(output_dir: str, live_log_placeholder, prompt_prese
                             "human_idea": human_idea,
                             "main_story_goal": main_story_goal,
                             "expected_total_words": int(expected_total_words),
+                            "chars_per_chapter": int(chars_per_chapter),
                             "trend_analysis": trend_analysis,
                             "prompt_preset_id": prompt_preset_id,
                         }
@@ -226,9 +236,12 @@ def _render_book_concept_preview(output_dir: str, live_log_placeholder, concept_
     if concept.get("innovation_point"):
         st.caption("**创新点**")
         st.write(concept["innovation_point"])
+    if concept.get("optimization_note"):
+        st.info(f"**结合风向的优化说明**：{concept['optimization_note']}")
 
-    c1, c2 = st.columns(2)
-    if c1.button("② 采纳并生成完整设定", key="btn-adopt-concept", type="primary", disabled=not GEMINI_API_KEY):
+    st.markdown("—")
+    if st.button("② 采纳并生成完整设定", key="btn-adopt-concept", type="primary",
+                 use_container_width=True, disabled=not GEMINI_API_KEY):
         try:
             result = _run_live_action(
                 live_log_placeholder,
@@ -238,6 +251,7 @@ def _render_book_concept_preview(output_dir: str, live_log_placeholder, concept_
                     human_idea=inputs.get("human_idea", ""),
                     main_story_goal=inputs.get("main_story_goal", ""),
                     expected_total_words=int(inputs.get("expected_total_words", 0)),
+                    chars_per_chapter=int(inputs.get("chars_per_chapter", 0)),
                     trend_analysis_text=inputs.get("trend_analysis", ""),
                     prompt_preset_id=inputs.get("prompt_preset_id", ""),
                     adopted_concept=concept,
@@ -254,9 +268,10 @@ def _render_book_concept_preview(output_dir: str, live_log_placeholder, concept_
             st.session_state.pop(concept_key, None)
             st.session_state.pop(inputs_key, None)
         st.rerun()
-    if c2.button("重新预览简纲", key="btn-repreview-concept", disabled=not GEMINI_API_KEY):
+    if st.button("重新预览简纲", key="btn-repreview-concept",
+                 use_container_width=True, disabled=not GEMINI_API_KEY):
         _rerun_book_concept_preview(live_log_placeholder, concept_key, inputs_key)
-    if st.button("放弃", key="btn-discard-concept"):
+    if st.button("放弃", key="btn-discard-concept", use_container_width=True):
         st.session_state.pop(concept_key, None)
         st.session_state.pop(inputs_key, None)
         st.rerun()
@@ -658,7 +673,13 @@ def _render_generation_tab(book_path: str, default_goal: str, prompt_preset_id: 
 def _render_overview(book_view: dict) -> None:
     world_setting = book_view["world_setting"]
     novel_setting = world_setting.get("novel_setting", {}) if isinstance(world_setting, dict) else {}
+    # 容错：书名/文案在番茄放顶层 commercial_packaging，default 放 business_analysis
     business = world_setting.get("business_analysis", {}) if isinstance(world_setting, dict) else {}
+    cp = world_setting.get("commercial_packaging", {}) if isinstance(world_setting, dict) else {}
+    copy = {**business, **{k: v for k, v in cp.items() if v}}
+    # outline 在番茄是顶层，default 在 novel_setting 下
+    outline = (world_setting.get("outline") or novel_setting.get("outline") or {}) if isinstance(world_setting, dict) else {}
+    romance = novel_setting.get("romance_blueprint", {}) or {}
     db_state = book_view["db_state"]
 
     left, right = st.columns([1.2, 1])
@@ -666,16 +687,15 @@ def _render_overview(book_view: dict) -> None:
         st.markdown("#### 世界观与商业定位")
         st.json(
             {
-                "book_title": business.get("book_title", ""),
-                "selected_genre": business.get("selected_genre", ""),
-                "tagline": business.get("tagline", ""),
-                "logline": business.get("logline", ""),
-                "blurb": business.get("blurb", ""),
-                "unique_selling_point": business.get("unique_selling_point", ""),
-                "click_moment": business.get("click_moment", ""),
+                "book_title": copy.get("book_title", ""),
+                "selected_genre": copy.get("selected_genre", "") or copy.get("target_shell", ""),
+                "tagline": copy.get("tagline", ""),
+                "logline": copy.get("logline", ""),
+                "synopsis": copy.get("synopsis", ""),
+                "blurb": copy.get("blurb", ""),
+                "unique_selling_point": copy.get("unique_selling_point", ""),
                 "prompt_preset": book_view.get("prompt_preset", {}),
                 "golden_finger": novel_setting.get("golden_finger", {}),
-                "reader_expectation": novel_setting.get("reader_expectation", {}),
                 "ending_blueprint": novel_setting.get("ending_blueprint", {}),
             }
         )
@@ -683,6 +703,28 @@ def _render_overview(book_view: dict) -> None:
         protagonist = db_state.get("protagonist", {})
         st.markdown("#### 当前主角状态")
         st.json(protagonist or {"message": "数据库中暂无主角数据"})
+
+    # ── 分卷剧情与感情线 ──────────────────────────────────────────────
+    volumes = outline.get("volumes") if isinstance(outline, dict) else None
+    if isinstance(volumes, list) and volumes:
+        st.markdown(f"#### 分卷剧情（共 {len(volumes)} 卷）")
+        for v in volumes:
+            if not isinstance(v, dict):
+                continue
+            with st.expander(f"第{v.get('volume_no','?')}卷 · {v.get('title','')}", expanded=False):
+                if v.get("summary"):
+                    st.markdown(f"**主线**：{v['summary']}")
+                if v.get("relationship_beat") or v.get("relationship"):
+                    st.markdown(f"**感情线**：{v.get('relationship_beat') or v.get('relationship')}")
+                if v.get("escalation"):
+                    st.caption(f"升级感：{v['escalation']}")
+                for s in v.get("sub_stories", []) or []:
+                    if isinstance(s, dict):
+                        st.markdown(f"- **{s.get('name','')}**：{s.get('content','')}")
+
+    if romance:
+        with st.expander("全书感情线蓝图（romance_blueprint）", expanded=False):
+            st.json(romance)
 
     st.markdown("#### 产物目录")
     for category, items in book_view["artifact_catalog"].items():
@@ -1472,6 +1514,17 @@ def _default_book_index(paths: list[str]) -> int:
 
 def _default_prompt_preset_index(prompt_preset_ids: list[str]) -> int:
     return _safe_index(prompt_preset_ids, "default")
+
+
+def _default_chars_per_chapter(prompt_presets: list[dict[str, Any]]) -> int:
+    """建书表单「每章最低字数」的默认值：取默认预设的建议字数，缺失回退 3000。"""
+    for preset in prompt_presets:
+        if preset.get("id") == "default":
+            try:
+                return int(preset.get("chars_per_chapter") or 3000)
+            except (TypeError, ValueError):
+                return 3000
+    return 3000
 
 
 def _prompt_preset_label(prompt_preset_id: str, prompt_presets: list[dict[str, Any]]) -> str:

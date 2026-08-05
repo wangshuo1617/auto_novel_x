@@ -142,13 +142,25 @@ class ActionResult:
     payload: dict[str, Any] | None = None
 
 
+def _book_copy_fields(world_setting: Any) -> dict[str, Any]:
+    """容错读取书名/文案字段：番茄放在顶层 commercial_packaging，
+    default 放在 business_analysis。合并两处（commercial_packaging 优先），供总览/列表统一取值。"""
+    if not isinstance(world_setting, dict):
+        return {}
+    business = world_setting.get("business_analysis", {}) or {}
+    cp = world_setting.get("commercial_packaging", {}) or {}
+    merged = dict(business)
+    merged.update({k: v for k, v in cp.items() if v})
+    return merged
+
+
 def list_books(output_dir: str | Path = "output") -> list[BookSummary]:
     books: list[BookSummary] = []
     prompt_preset_map = {preset["id"]: preset for preset in list_prompt_presets()}
     for book_dir in list_book_dirs(output_dir):
         reconcile_stale_generation_state(book_dir)
         world_setting = load_json_file(book_dir / "world_setting.json", {})
-        business = world_setting.get("business_analysis", {}) if isinstance(world_setting, dict) else {}
+        business = _book_copy_fields(world_setting)
         book_meta = _load_book_meta(book_dir)
         prompt_preset_id = str(book_meta.get("prompt_preset_id") or DEFAULT_PROMPT_PRESET_ID)
         prompt_preset = prompt_preset_map.get(prompt_preset_id) or prompt_preset_map.get(DEFAULT_PROMPT_PRESET_ID, {})
@@ -259,6 +271,7 @@ def create_book_with_initialization(
     human_idea: str,
     main_story_goal: str,
     expected_total_words: int,
+    chars_per_chapter: int = 0,
     trend_analysis_text: str = "",
     prompt_preset_id: str = DEFAULT_PROMPT_PRESET_ID,
     adopted_concept: dict[str, Any] | None = None,
@@ -268,9 +281,10 @@ def create_book_with_initialization(
     if trend_analysis_text.strip():
         trend_analysis = json.loads(trend_analysis_text)
 
-    # 按预设每章字数 + 预期总字数推算全书规模（纯代码，零 token）
-    chars_per_chapter = get_preset_chars_per_chapter(prompt_preset_id)
-    scale = plan_book_scale(int(expected_total_words or 0), chars_per_chapter)
+    # 每章字数：优先用建书时手填值，未填则回退所选预设的建议值
+    effective_cpc = int(chars_per_chapter) if chars_per_chapter and int(chars_per_chapter) > 0 else get_preset_chars_per_chapter(prompt_preset_id)
+    # 按每章字数 + 预期总字数推算全书规模（纯代码，零 token）
+    scale = plan_book_scale(int(expected_total_words or 0), effective_cpc)
 
     # 采纳的简纲作为约束并入 human_idea，让完整世界观生成不偏离预览
     effective_idea = human_idea.strip()
@@ -311,8 +325,8 @@ def create_book_with_initialization(
             "scale": scale,
         },
         message=(
-            f"书籍已创建并完成初始化。全书约 {scale['total_chapters']} 章 / "
-            f"{scale['volume_count']} 卷（每章约 {scale['chars_per_chapter']} 字）。"
+            f"书籍已创建并完成初始化。全书约 {scale['total_chapters']} 章（每章约 "
+            f"{scale['chars_per_chapter']} 字）；分卷数以「总览」页展示的剧情大纲为准。"
         ),
         log_callback=log_callback,
     )
@@ -799,8 +813,15 @@ def _regenerate_chapter_markdown(book_path: Path, relative_path: str, prompt_pre
     raw_text = ""
     chapter_title = f"第{chapter_num}章"
 
-    with use_prompt_preset(prompt_preset_id):
-        from utils.prompt_presets import get_preset_chars_per_chapter
+    _meta = _load_book_meta(book_path)
+    book_cpc = 0
+    if isinstance(_meta, dict):
+        try:
+            book_cpc = int(_meta.get("chars_per_chapter") or 0)
+        except (TypeError, ValueError):
+            book_cpc = 0
+    from utils.prompt_presets import get_preset_chars_per_chapter, use_book_chars_per_chapter
+    with use_prompt_preset(prompt_preset_id), use_book_chars_per_chapter(book_cpc):
         target_chars = get_preset_chars_per_chapter()
         word_floor = int(target_chars * 0.9)
         for attempt in range(3):

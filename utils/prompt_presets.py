@@ -273,11 +273,39 @@ def _load_preset_meta(preset_id: str) -> dict[str, Any]:
     }
 
 
+_ACTIVE_CHARS_PER_CHAPTER: contextvars.ContextVar[int] = contextvars.ContextVar(
+    "active_chars_per_chapter",
+    default=0,
+)
+
+
 def get_preset_chars_per_chapter(preset_id: str | None = None) -> int:
-    """读取某预设的「每章目标字数」（番茄2800/晋江3300/默认3000）。
-    preset_id 省略时用当前激活预设。供正文生成、字数底线、扩写目标统一取值，替代散落硬编码。"""
-    resolved = preset_id or get_active_prompt_preset_id()
-    return _load_preset_meta(resolved).get("chars_per_chapter", DEFAULT_CHARS_PER_CHAPTER)
+    """读取「每章目标字数」用于正文生成/字数下限/扩写目标。
+
+    优先级：显式传入 preset_id 时只看该预设；否则先看当前书籍覆盖值
+    （use_book_chars_per_chapter，来自建书时手填并存入 book_meta），
+    再回退当前激活预设的建议值。"""
+    if preset_id:
+        return _load_preset_meta(preset_id).get("chars_per_chapter", DEFAULT_CHARS_PER_CHAPTER)
+    override = _ACTIVE_CHARS_PER_CHAPTER.get()
+    if override and override > 0:
+        return override
+    return _load_preset_meta(get_active_prompt_preset_id()).get("chars_per_chapter", DEFAULT_CHARS_PER_CHAPTER)
+
+
+@contextlib.contextmanager
+def use_book_chars_per_chapter(chars_per_chapter: int | None):
+    """在此上下文内，把「每章字数」覆盖为某本书 book_meta 里手填的值。
+    传入 0/None 时不覆盖（回退预设）。供章节生成/重生成入口包裹使用。"""
+    try:
+        value = int(chars_per_chapter or 0)
+    except (TypeError, ValueError):
+        value = 0
+    token = _ACTIVE_CHARS_PER_CHAPTER.set(value if value > 0 else 0)
+    try:
+        yield value
+    finally:
+        _ACTIVE_CHARS_PER_CHAPTER.reset(token)
 
 
 

@@ -40,7 +40,7 @@ class ArcDirector:
             "main_story_goal": self.main_story_goal,
             "previous_volume_summary": self.previous_volume_summary,
             "volume_num": self.volume_num,
-            "target_chapters": self.target_chapters or "（未指定，按平台惯例20-25章）",
+            "target_chapters": self.target_chapters or "（未指定：请你按本卷 roadmap 阶段数与剧情量自行决定本卷章数，写进 target_chapters）",
             "review_feedback": self.review_feedback,
         }
         self.user_prompt = load_prompt_config("arc_director_prompt", "user", **prepare_data)

@@ -23,6 +23,8 @@ from workflows.book_loader import load_existing_book
 from workflows.phase_initialization import run_initialization
 from workflows.chapter_pipeline import run_chapter_generation
 from workflows.phase_new_volume import run_new_volume
+# TrendScout 为可选入口：主循环不直接调用它，趋势数据(trend_analysis)由前端在建书时注入 MainLoop；
+# 仅本文件 __main__ 的示例里演示了独立调用。保留导入以支持该示例与外部脚本。
 from agents.trend_scout import TrendScout
 from utils.book_artifacts import load_json_file
 from utils.llm_logging import use_llm_log_context
@@ -148,59 +150,27 @@ class MainLoop:
         return complete
 
     def _resolve_volume_target_chapters(self, default_target: int = 20) -> int:
-        """推算当前卷的目标章数。
+        """推算当前卷的目标章数（C1 单一权威源）。
 
         优先级：
-        1. volume_plan 显式的结构化 target_chapters 字段；
-        2. roadmap 各阶段的「约N-M章」区间，自动识别两种历史写法：
-             - 累计章号，如 "Setup(约1-5章)…Climax(约16-20章)"：区间从 1 起、
-               依次衔接（首尾相接、单调递增）→ 卷末 = 最后一段的上限（20）；
-             - 阶段长度，如 "阶段一…(约5-6章)…阶段四…(约3-5章)"：区间不衔接/重叠
-               → 卷末 = 各阶段长度（取每段上限）之和。
-           旧逻辑「只取最后一段数字」对阶段长度写法会把 3-5 误判成卷末第5章，
-           导致提前翻卷；这里按写法分别处理，避免该错位。
-        3. 都拿不到时回退 default_target（20 章）。
+        1. volume_plan.target_chapters（ArcDirector 已按 book_meta 种子强制回填此值）；
+        2. book_meta 的 per_volume_targets[卷号] / chapters_per_volume（建书期种子）；
+        3. 回退 default_target（20 章）。
+
+        不再从 roadmap 的 stage 文本正则解析章号区间——那是旧的第二真相源，
+        与 target_chapters 常不一致，正是 C1 的分叉根因。阶段区间统一由
+        build_volume_progress(target_chapters=...) 派生。
         """
-        if not self.volume_plan:
-            return default_target
+        if self.volume_plan:
+            explicit = self.volume_plan.get("target_chapters")
+            if isinstance(explicit, int) and explicit > 0:
+                return explicit
 
-        explicit = self.volume_plan.get("target_chapters")
-        if isinstance(explicit, int) and explicit > 0:
-            return explicit
+        from_meta = self._target_chapters_for_volume(self.current_volume_num)
+        if isinstance(from_meta, int) and from_meta > 0:
+            return from_meta
 
-        roadmap = self.volume_plan.get("roadmap", []) or []
-        if not roadmap:
-            return default_target
-
-        import re
-        ranges: list[tuple[int, int]] = []
-        for stage in roadmap:
-            stage_text = stage.get("stage", "") if isinstance(stage, dict) else str(stage)
-            m = re.search(r"约?\s*(\d+)\s*[-~至到]\s*(\d+)\s*章", stage_text)
-            if m:
-                lo, hi = int(m.group(1)), int(m.group(2))
-                ranges.append((lo, hi) if hi >= lo else (hi, lo))
-                continue
-            m2 = re.search(r"约?\s*(\d+)\s*章", stage_text)
-            if m2:
-                n = int(m2.group(1))
-                ranges.append((n, n))
-
-        if not ranges:
-            return default_target
-
-        # 判断是否为「累计章号」写法：从 1 起、各段首尾相接（允许±1 容差）、单调递增
-        is_cumulative = ranges[0][0] <= 2
-        if is_cumulative:
-            for prev, cur in zip(ranges, ranges[1:]):
-                if cur[0] < prev[1] or cur[0] - prev[1] > 2:
-                    is_cumulative = False
-                    break
-
-        if is_cumulative:
-            return max(hi for _, hi in ranges)
-        # 阶段长度写法：累加每段上限
-        return sum(hi for _, hi in ranges)
+        return default_target
 
     def start_new_volume(self) -> None:
         """开始新的一卷：委托给 phase_new_volume 执行。"""

@@ -32,6 +32,32 @@
             "goal": {
               "type": "string",
               "description": "阶段目标"
+            },
+            "conflicts": {
+              "type": "array",
+              "description": "该阶段2-4个具体冲突事件（钩子/反转/爽点/揭秘），落到具体人物与事件，撑起本阶段章数",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "event": {
+                    "type": "string",
+                    "description": "冲突事件一句话（谁·因何·与谁·冲突什么·结果）"
+                  },
+                  "type": {
+                    "type": "string",
+                    "description": "冲突类型：钩子/反转/爽点/揭秘/打脸/关系推进 等"
+                  },
+                  "est_chapters": {
+                    "type": "integer",
+                    "description": "该冲突事件预计写几章（一般2-3章）"
+                  }
+                },
+                "required": [
+                  "event",
+                  "type",
+                  "est_chapters"
+                ]
+              }
             }
           },
           "required": [

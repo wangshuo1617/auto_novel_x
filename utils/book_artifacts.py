@@ -246,6 +246,72 @@ def volume_count_from_outline(world_setting: dict[str, Any] | None) -> int:
     return len([v for v in volumes if isinstance(v, dict)])
 
 
+def _outline_volumes(world_setting: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """定位 world_architect 输出里的 outline.volumes（番茄放顶层，default 在 novel_setting 下）。"""
+    if not isinstance(world_setting, dict):
+        return []
+    ns = world_setting.get("novel_setting")
+    outline = (ns or {}).get("outline") if isinstance(ns, dict) else None
+    if not isinstance(outline, dict):
+        outline = world_setting.get("outline") if isinstance(world_setting.get("outline"), dict) else {}
+    volumes = outline.get("volumes") if isinstance(outline, dict) else None
+    return [v for v in volumes if isinstance(v, dict)] if isinstance(volumes, list) else []
+
+
+def volume_outline_for(world_setting: dict[str, Any] | None, volume_num: int) -> dict[str, Any]:
+    """取第 volume_num 卷在总纲里已定的剧情条目（主线/小故事/感情线），供 arc_director 忠实展开。
+    优先按 volume_no 匹配，回退按顺序取第 volume_num 个。找不到返回 {}。"""
+    volumes = _outline_volumes(world_setting)
+    if not volumes:
+        return {}
+    for v in volumes:
+        try:
+            if int(v.get("volume_no")) == int(volume_num):
+                return v
+        except (TypeError, ValueError):
+            continue
+    if 1 <= volume_num <= len(volumes):
+        return volumes[volume_num - 1]
+    return {}
+
+
+def per_volume_targets_from_outline(
+    world_setting: dict[str, Any] | None,
+    total_chapters: int = 0,
+) -> list[int]:
+    """从 outline.volumes[].chapter_count 读各卷章数预算，并按比例归一化到 sum≈total_chapters。
+
+    world_architect 按各卷剧情体量分配 chapter_count；这里做代码归一化确保各卷之和正好等于
+    全书总章数（保证篇幅），并防止某卷畸多畸少的偏差被放大。total_chapters<=0 时不归一化、
+    原样返回。任一卷缺 chapter_count 时返回 []（调用方回退）。"""
+    volumes = _outline_volumes(world_setting)
+    if not volumes:
+        return []
+    raw: list[int] = []
+    for v in volumes:
+        try:
+            n = int(v.get("chapter_count"))
+        except (TypeError, ValueError):
+            return []
+        if n <= 0:
+            return []
+        raw.append(n)
+
+    total = int(total_chapters or 0)
+    if total <= 0:
+        return raw
+
+    raw_sum = sum(raw)
+    if raw_sum == total:
+        return raw
+    # 按比例缩放到 total，末卷吸收取整余数，保证 sum 精确等于 total
+    scaled = [max(1, round(n * total / raw_sum)) for n in raw]
+    diff = total - sum(scaled)
+    if scaled:
+        scaled[-1] = max(1, scaled[-1] + diff)
+    return scaled
+
+
 def chapter_display_name(path: str | Path) -> str:
     identity = parse_chapter_identity(path)
     if not identity:

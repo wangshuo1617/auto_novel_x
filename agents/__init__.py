@@ -6,7 +6,6 @@ from .world_architect import WorldArchitect
 from .element_designer import ElementDesigner
 from .plot_engineer import PlotEngineer
 from .draft_smith import DraftSmith
-from .style_polisher import StylePolisher
 from .continuity_keeper import ContinuityKeeper
 
 # 新增：已根据 prompt 补齐的智能体模块
@@ -20,7 +19,6 @@ __all__ = [
     "ElementDesigner",
     "PlotEngineer",
     "DraftSmith",
-    "StylePolisher",
     "ContinuityKeeper",
     "ArcDirector",
     "LoreArchivist",

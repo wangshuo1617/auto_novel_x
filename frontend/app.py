@@ -15,6 +15,9 @@ if str(project_root) not in sys.path:
 from config import GEMINI_API_KEY
 from frontend.services import (
     create_book_with_initialization,
+    create_book_and_world,
+    finalize_book_setup,
+    save_world_outline_edit,
     preview_book_concept,
     create_prompt_preset_copy,
     create_short_story_outline,
@@ -23,6 +26,12 @@ from frontend.services import (
     generate_short_story_chapter,
     get_book_health_report,
     get_chapter_outline_preview,
+    get_volume_outline_preview,
+    save_volume_outline,
+    regenerate_volume_outline,
+    list_volume_outlines,
+    mark_volume_approved,
+    all_volumes_approved,
     get_artifact_chapter_outline,
     save_artifact_chapter_outline,
     get_database_table,
@@ -149,8 +158,8 @@ def _render_novel_mode(output_dir: str, live_log_placeholder) -> None:
 def _render_create_book_form(output_dir: str, live_log_placeholder, prompt_presets: list[dict[str, Any]]) -> None:
     concept_key = "pending_book_concept"
     inputs_key = "pending_book_inputs"
-    # 有待采纳的简纲时强制展开，否则预览+采纳按钮会藏在折叠的 expander 里
-    expand_form = concept_key in st.session_state
+    # 有待采纳的简纲/待审核的分卷时强制展开，否则审核区会藏在折叠的 expander 里
+    expand_form = concept_key in st.session_state or "pending_world_review" in st.session_state
     with st.expander("➕ 新建书籍", expanded=expand_form):
         prompt_options = [preset["id"] for preset in prompt_presets]
         with st.form("create-book-form", clear_on_submit=False):
@@ -215,6 +224,10 @@ def _render_create_book_form(output_dir: str, live_log_placeholder, prompt_prese
         if concept_key in st.session_state:
             _render_book_concept_preview(output_dir, live_log_placeholder, concept_key, inputs_key)
 
+        # ── 世界观+分卷剧情审核（采纳简纲后）：可编辑，确认后再建元素/第一卷 ──
+        if "pending_world_review" in st.session_state:
+            _render_world_review(live_log_placeholder)
+
 
 def _render_book_concept_preview(output_dir: str, live_log_placeholder, concept_key: str, inputs_key: str) -> None:
     concept = st.session_state.get(concept_key) or {}
@@ -240,13 +253,13 @@ def _render_book_concept_preview(output_dir: str, live_log_placeholder, concept_
         st.info(f"**结合风向的优化说明**：{concept['optimization_note']}")
 
     st.markdown("—")
-    if st.button("② 采纳并生成完整设定", key="btn-adopt-concept", type="primary",
+    if st.button("② 采纳并生成世界观+分卷", key="btn-adopt-concept", type="primary",
                  use_container_width=True, disabled=not GEMINI_API_KEY):
         try:
             result = _run_live_action(
                 live_log_placeholder,
-                heading="正在按简纲生成完整设定与第一卷...",
-                runner=lambda log_callback: create_book_with_initialization(
+                heading="正在按简纲生成世界观与分卷剧情...",
+                runner=lambda log_callback: create_book_and_world(
                     output_dir=output_dir,
                     human_idea=inputs.get("human_idea", ""),
                     main_story_goal=inputs.get("main_story_goal", ""),
@@ -261,12 +274,16 @@ def _render_book_concept_preview(output_dir: str, live_log_placeholder, concept_
         except Exception as exc:
             _set_last_action(kind="error", message=str(exc), logs=traceback.format_exc())
         else:
-            _set_last_action_result(result)
-            payload = result.payload or {}
-            if payload.get("book_dir"):
-                st.session_state["selected_book_path"] = payload["book_dir"]
-            st.session_state.pop(concept_key, None)
-            st.session_state.pop(inputs_key, None)
+            if result.success and result.payload:
+                st.session_state["pending_world_review"] = {
+                    "book_dir": result.payload.get("book_dir"),
+                    "prompt_preset_id": result.payload.get("prompt_preset_id", ""),
+                    "world_setting": result.payload.get("world_setting", {}),
+                }
+                st.session_state.pop(concept_key, None)
+                st.session_state.pop(inputs_key, None)
+            else:
+                _set_last_action_result(result)
         st.rerun()
     if st.button("重新预览简纲", key="btn-repreview-concept",
                  use_container_width=True, disabled=not GEMINI_API_KEY):
@@ -299,6 +316,95 @@ def _rerun_book_concept_preview(live_log_placeholder, concept_key: str, inputs_k
         else:
             _set_last_action_result(result)
     st.rerun()
+
+
+def _render_world_review(live_log_placeholder) -> None:
+    """世界观+分卷剧情审核：展示书名/简介 + 逐卷剧情，可编辑整份 world_setting，
+    保存即重算章数预算；确认后才生成元素+第一卷。"""
+    review = st.session_state.get("pending_world_review") or {}
+    book_dir = review.get("book_dir")
+    preset = review.get("prompt_preset_id", "")
+    ws = review.get("world_setting") or {}
+    if not book_dir:
+        return
+
+    st.markdown("##### 世界观 + 分卷剧情审核（确认后再生成元素与第一卷）")
+    cp = ws.get("commercial_packaging", {}) or {}
+    ba = ws.get("business_analysis", {}) or {}
+    title = cp.get("book_title") or ba.get("book_title") or ""
+    alt_titles = cp.get("alt_titles") if isinstance(cp.get("alt_titles"), list) else []
+    logline = cp.get("logline") or ba.get("logline") or ""
+    synopsis = cp.get("synopsis") or ""
+    if title:
+        st.markdown(f"**书名（主）**：{title}")
+    if alt_titles:
+        alts = "　".join(f"{i+1}. {str(t)}" for i, t in enumerate(alt_titles) if str(t).strip())
+        if alts:
+            st.caption(f"备选书名：{alts}")
+    if logline:
+        st.caption(f"一句话简介：{logline}")
+    if synopsis:
+        st.caption(f"简纲：{synopsis}")
+
+    outline = ws.get("outline") or (ws.get("novel_setting", {}) or {}).get("outline") or {}
+    volumes = outline.get("volumes") if isinstance(outline, dict) else None
+    if isinstance(volumes, list) and volumes:
+        st.markdown(f"**分卷剧情（共 {len(volumes)} 卷）** — 可在下方 JSON 编辑后保存")
+        for v in volumes:
+            if not isinstance(v, dict):
+                continue
+            cc = v.get("chapter_count")
+            with st.expander(f"第{v.get('volume_no','?')}卷 · {v.get('title','')}"
+                             + (f"（约{cc}章）" if cc else ""), expanded=False):
+                if v.get("summary"):
+                    st.markdown(f"**主线**：{v['summary']}")
+                if v.get("relationship_beat"):
+                    st.markdown(f"**感情线**：{v['relationship_beat']}")
+                for s in v.get("sub_stories", []) or []:
+                    if isinstance(s, dict):
+                        st.markdown(f"- {s.get('name','')}：{s.get('content','')}")
+
+    edited = st.text_area(
+        "编辑 world_setting（改分卷剧情/书名/简介，保存后重算章数预算）",
+        value=json.dumps(ws, ensure_ascii=False, indent=2),
+        height=420, key="world-review-edit",
+    )
+
+    if st.button("保存修改（写回并重算章数预算）", key="btn-save-world-review", use_container_width=True):
+        try:
+            result = save_world_outline_edit(book_dir, edited)
+            if result.success and result.payload:
+                st.session_state["pending_world_review"]["world_setting"] = result.payload.get("world_setting", ws)
+                tgt = result.payload.get("per_volume_targets", [])
+                _set_last_action(kind="success", message=f"已保存，章数预算重算为 {tgt}（共{sum(tgt) if tgt else 0}章）", logs="")
+            else:
+                _set_last_action_result(result)
+        except Exception as exc:
+            _set_last_action(kind="error", message=str(exc), logs=traceback.format_exc())
+        st.rerun()
+
+    if st.button("③ 确认并生成元素+第一卷", key="btn-finalize-book", type="primary",
+                 use_container_width=True, disabled=not GEMINI_API_KEY):
+        try:
+            result = _run_live_action(
+                live_log_placeholder,
+                heading="正在生成初始元素与第一卷粗纲...",
+                runner=lambda log_callback: finalize_book_setup(
+                    book_dir, edited_world_setting_json=edited,
+                    prompt_preset_id=preset, log_callback=log_callback),
+            )
+        except Exception as exc:
+            _set_last_action(kind="error", message=str(exc), logs=traceback.format_exc())
+        else:
+            _set_last_action_result(result)
+            if result.success:
+                st.session_state["selected_book_path"] = book_dir
+                st.session_state.pop("pending_world_review", None)
+        st.rerun()
+
+    if st.button("放弃这本书", key="btn-discard-world-review", use_container_width=True):
+        st.session_state.pop("pending_world_review", None)
+        st.rerun()
 
 
 def _render_prompt_editor_button() -> None:
@@ -549,10 +655,90 @@ def _render_action_bar(book_path: str, default_goal: str, prompt_preset_id: str,
     st.sidebar.caption(f"当前 Prompt 预设：{prompt_preset_id}")
 
     col1, col2 = st.sidebar.columns(2)
-    if col1.button("生成下一章", use_container_width=True, disabled=not GEMINI_API_KEY):
+    _gate_ok = all_volumes_approved(book_path)
+    if col1.button("生成下一章", use_container_width=True, disabled=not GEMINI_API_KEY or not _gate_ok):
         _run_action(book_path, "generate_chapter", goal, prompt_preset_id, live_log_placeholder)
     if col2.button("开始新卷", use_container_width=True, disabled=not GEMINI_API_KEY):
         _run_action(book_path, "start_new_volume", goal, prompt_preset_id, live_log_placeholder)
+
+
+def _render_volume_outline_review(book_path: str, prompt_preset_id: str, live_log_placeholder) -> None:
+    """全书逐卷粗纲审核：每卷可生成/编辑/重生成/标记通过；全书通过后才解锁细纲。"""
+    edit_key = f"vol_outline_edit::{hash(book_path)}"  # 记录哪一卷正在编辑
+    overview = list_volume_outlines(book_path)
+    total = overview["total_volumes"]
+    approved_n = overview["approved_count"]
+    all_ok = overview["all_approved"]
+
+    header = f"📋 全书粗纲审核（{approved_n}/{total} 卷已通过）"
+    with st.expander(header, expanded=not all_ok):
+        if all_ok:
+            st.success(f"✅ 全书 {total} 卷粗纲已全部审核通过，可以开始生成章节细纲。")
+        else:
+            st.warning(f"⚠️ 全书 {total} 卷粗纲需逐卷生成并审核通过；当前 {approved_n}/{total}。全部通过后才能生成章节。")
+
+        for v in overview["volumes"]:
+            vnum = v["volume_num"]
+            gen = v["generated"]
+            appr = v["approved"]
+            stats = v["stats"]
+            badge = "✅已通过" if (appr and gen) else ("🟡待审核" if gen else "⚪未生成")
+            title = v.get("title") or ""
+            with st.expander(f"第{vnum}卷 · {title}  —  {badge}", expanded=False):
+                if gen:
+                    cc, tc, est = stats.get("conflict_count", 0), stats.get("target_chapters", 0), stats.get("est_chapters_total", 0)
+                    line = f"{cc} 个冲突点（预计承载 {est} 章）／ 目标 {tc} 章"
+                    (st.success if stats.get("supports") else st.warning)(
+                        (f"✅ {line} — 支撑得起" if stats.get("supports") else f"⚠️ {line} — 冲突偏稀，建议多拆冲突或降低目标章数"))
+                    # 冲突骨架速览
+                    for si, stage in enumerate(v["plan"].get("roadmap", []) or [], 1):
+                        if not isinstance(stage, dict):
+                            continue
+                        confs = stage.get("conflicts", []) or []
+                        st.markdown(f"**阶段{si}：{stage.get('stage','')}**（{len(confs)} 冲突）")
+                        for c in confs:
+                            if isinstance(c, dict):
+                                st.markdown(f"- [{c.get('type','')}·{c.get('est_chapters','?')}章] {c.get('event','')}")
+
+                # 操作按钮
+                b1, b2 = st.columns(2)
+                gen_label = "重新生成本卷粗纲" if gen else "生成本卷粗纲"
+                if b1.button(gen_label, key=f"gen-vol-{vnum}", use_container_width=True, disabled=not GEMINI_API_KEY):
+                    try:
+                        _run_live_action(
+                            live_log_placeholder, heading=f"正在生成第{vnum}卷粗纲...",
+                            runner=lambda lc, _v=vnum: regenerate_volume_outline(book_path, volume_num=_v, prompt_preset_id=prompt_preset_id, log_callback=lc),
+                        )
+                    except Exception as exc:
+                        _set_last_action(kind="error", message=str(exc), logs=traceback.format_exc())
+                    st.rerun()
+                if gen:
+                    if appr:
+                        if b2.button("撤销审核通过", key=f"unappr-vol-{vnum}", use_container_width=True):
+                            mark_volume_approved(book_path, vnum, approved=False)
+                            st.rerun()
+                    else:
+                        if b2.button("✅ 标记本卷审核通过", key=f"appr-vol-{vnum}", type="primary", use_container_width=True):
+                            mark_volume_approved(book_path, vnum, approved=True)
+                            st.rerun()
+
+                    # 编辑（展开/收起）
+                    if st.button("编辑本卷粗纲", key=f"edit-vol-{vnum}", use_container_width=True):
+                        st.session_state[edit_key] = vnum
+                        st.rerun()
+                    if st.session_state.get(edit_key) == vnum:
+                        edited = st.text_area("编辑本卷粗纲（JSON，保存后需重新审核）",
+                                              value=v.get("plan_json", ""), height=340, key=f"vol-edit-area-{vnum}")
+                        if st.button("保存粗纲修改", key=f"save-vol-{vnum}", type="primary", use_container_width=True):
+                            try:
+                                result = save_volume_outline(book_path, vnum, edited)
+                                _set_last_action(kind="success" if result.success else "error",
+                                                 message=result.message, logs=result.logs)
+                                if result.success:
+                                    st.session_state.pop(edit_key, None)
+                            except Exception as exc:
+                                _set_last_action(kind="error", message=str(exc), logs=traceback.format_exc())
+                            st.rerun()
 
 
 def _render_generation_tab(book_path: str, default_goal: str, prompt_preset_id: str, live_log_placeholder) -> None:
@@ -561,13 +747,22 @@ def _render_generation_tab(book_path: str, default_goal: str, prompt_preset_id: 
 
     goal = st.text_input("全书目标", value=default_goal, key=f"tab-main-story-goal-{hash(book_path)}")
 
+    # ── 本卷粗纲审核（判断粗纲能否支撑本卷章数，可改/重出后再生成章节）──────────
+    _render_volume_outline_review(book_path, prompt_preset_id, live_log_placeholder)
+
+    # 硬闸口：全书粗纲未全部审核通过前，禁用一切章节生成
+    gate_ok = all_volumes_approved(book_path)
+    gen_disabled = not GEMINI_API_KEY or not gate_ok
+    if not gate_ok:
+        st.warning("🔒 章节生成已锁定。需满足两个前提：①全书粗纲逐卷生成并标记通过；②已点「③ 确认并生成元素+第一卷」建好初始角色/地点（否则细纲会用错误的占位ID）。")
+
     # ── 两步生成：先预览细纲，确认后再生成正文 ──────────────────────────────
     st.markdown("#### 生成下一章（推荐：先预览细纲）")
     pending_key = "pending_chapter_outline"
 
     col_preview, col_confirm, col_skip = st.columns(3)
     if col_preview.button("① 预览细纲", key="btn-preview-outline",
-                          use_container_width=True, disabled=not GEMINI_API_KEY):
+                          use_container_width=True, disabled=gen_disabled):
         try:
             result = _run_live_action(
                 live_log_placeholder,
@@ -591,7 +786,7 @@ def _render_generation_tab(book_path: str, default_goal: str, prompt_preset_id: 
         st.rerun()
 
     if col_skip.button("直接生成（不预览细纲）", key="tab-generate-chapter",
-                       use_container_width=True, disabled=not GEMINI_API_KEY):
+                       use_container_width=True, disabled=gen_disabled):
         st.session_state.pop(pending_key, None)
         _run_action(book_path, "generate_chapter", goal, prompt_preset_id, live_log_placeholder)
 
@@ -618,7 +813,7 @@ def _render_generation_tab(book_path: str, default_goal: str, prompt_preset_id: 
         )
         c1, c2 = st.columns(2)
         if c1.button("② 确认，按此大纲生成正文", key="btn-confirm-outline",
-                     use_container_width=True, disabled=not GEMINI_API_KEY, type="primary"):
+                     use_container_width=True, disabled=gen_disabled, type="primary"):
             try:
                 result = _run_live_action(
                     live_log_placeholder,
@@ -663,7 +858,7 @@ def _render_generation_tab(book_path: str, default_goal: str, prompt_preset_id: 
         "连续生成章数", min_value=2, max_value=5, value=2, step=1, key="tab-generate-chapter-count",
     )
     if batch_col2.button("按数量连续生成", key="tab-generate-chapters",
-                         use_container_width=True, disabled=not GEMINI_API_KEY):
+                         use_container_width=True, disabled=gen_disabled):
         _run_action(
             book_path, "generate_chapters", goal, prompt_preset_id, live_log_placeholder,
             chapter_count=int(chapter_count),

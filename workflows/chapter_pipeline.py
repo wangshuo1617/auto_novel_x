@@ -27,8 +27,54 @@ from utils.story_context import (
     story_memory_path,
 )
 from workflows.review_utils import is_review_passed, run_reader_review
+from utils.asset_normalize import normalize_addon_assets
+from utils.asset_summaries import build_world_setting_summary, build_existing_assets_summary
 
-PLOT_ARC_CHAPTER_COUNT = 10
+PLOT_ARC_CHAPTER_COUNT = 5
+
+
+def _batch_chapters_for_current_stage(loop) -> int:
+    """本批细纲章数 = 当前 roadmap 阶段从当前章到阶段末的剩余章数（按阶段一批）。
+    阶段区间由 volume_plan.target_chapters 派生（C1 单一权威源）；缺失时回退旧解析/PLOT_ARC_CHAPTER_COUNT。"""
+    try:
+        progress = _volume_progress(loop)
+        stage = progress.get("current_stage") if isinstance(progress, dict) else None
+        rng = stage.get("chapter_range") if isinstance(stage, dict) else None
+        if isinstance(rng, dict):
+            end = int(rng.get("end"))
+            remaining = end - int(loop.current_chapter_num) + 1
+            if remaining >= 1:
+                return remaining
+    except Exception:
+        pass
+    return PLOT_ARC_CHAPTER_COUNT
+
+
+def _volume_progress(loop) -> dict:
+    """当前章的 volume_progress，按 (volume_plan, 当前章, target) 记忆化，一章内只算一次（R4）。"""
+    target = _volume_target_chapters(loop)
+    key = (id(loop.volume_plan), loop.current_chapter_num, target)
+    cache = getattr(loop, "_vp_cache", None)
+    if cache and cache[0] == key:
+        return cache[1]
+    vp = build_volume_progress(loop.volume_plan or {}, loop.current_chapter_num, target_chapters=target)
+    loop._vp_cache = (key, vp)
+    return vp
+
+
+def _volume_target_chapters(loop) -> int:
+    """当前卷的目标章数（C1 单一权威源）：优先 volume_plan.target_chapters（ArcDirector 已回填），
+    再退 MainLoop._resolve_volume_target_chapters（book_meta 兜底）。拿不到返回 0。"""
+    try:
+        explicit = int((loop.volume_plan or {}).get("target_chapters") or 0)
+        if explicit > 0:
+            return explicit
+    except (TypeError, ValueError):
+        pass
+    try:
+        return int(loop._resolve_volume_target_chapters())
+    except Exception:
+        return 0
 
 
 def _load_writing_guidelines(book_dir) -> str:
@@ -90,8 +136,31 @@ def _build_character_cards(character_cards) -> str:
     return "\n".join(lines)
 
 
-def _apply_vocab_corrections(text: str, world_rules: dict | None = None) -> tuple[str, list[str]]:
-    """生成后、审核前自动修正已知词汇违规，避免因称谓问题触发全章重写。返回 (修正后文本, 修正说明列表)。"""
+def _load_vocab_fixes_file(book_dir) -> list[tuple[str, str]]:
+    """读取书目录下可选的 vocab_fixes.json（人工维护的 per-book 词汇修正表），
+    格式 {"fixes": [["坏词","好词"], ...]}。缺失/格式非法时返回空表。"""
+    from pathlib import Path
+    path = Path(book_dir) / "vocab_fixes.json"
+    if not path.exists():
+        return []
+    data = load_json_file(path, {})
+    raw = data.get("fixes") if isinstance(data, dict) else None
+    fixes: list[tuple[str, str]] = []
+    for pair in raw or []:
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            bad, good = str(pair[0]).strip(), str(pair[1]).strip()
+            if bad and good:
+                fixes.append((bad, good))
+    return fixes
+
+
+def _apply_vocab_corrections(text: str, world_rules: dict | None = None, book_dir=None) -> tuple[str, list[str]]:
+    """生成后、审核前自动修正已知词汇违规，避免因称谓问题触发全章重写。返回 (修正后文本, 修正说明列表)。
+
+    修正来源（不含硬编码）：
+      1) world_rules.title_system[].forbidden_titles → titles[0]（随世界观走）；
+      2) 书目录下可选 vocab_fixes.json（人工维护的 per-book 覆盖表）。
+    """
     corrections: list[str] = []
 
     # 1. 从 world_rules 提取 forbidden_titles 及其修正映射
@@ -105,13 +174,10 @@ def _apply_vocab_corrections(text: str, world_rules: dict | None = None) -> tupl
                     # 用该机构第一个合法称谓做替换参考
                     title_fixes.append((bad, correct[0]))
 
-    # 2. 硬编码高频已知修正（覆盖未在 world_rules 里声明的通用情况）
-    static_fixes: list[tuple[str, str]] = [
-        ("暗探",    "番役"),
-        ("提督大人", "督主"),
-    ]
+    # 2. 可选的 per-book 词汇修正表（取代原硬编码 static_fixes）
+    file_fixes = _load_vocab_fixes_file(book_dir) if book_dir is not None else []
 
-    all_fixes = static_fixes + title_fixes
+    all_fixes = title_fixes + file_fixes
     for bad, good in all_fixes:
         if bad in text:
             text = text.replace(bad, good)
@@ -145,8 +211,16 @@ def run_chapter_generation(loop, outline_override: str = "") -> Dict[str, Any]:
             rules_card = _build_world_rules_card(world_rules)
             draft_story_context = f"【世界规则速查卡（强制遵守）】\n{rules_card}\n\n{draft_story_context}"
         # 注入人设卡（防人设崩塌）：写对白/动作前强制比对角色的说话方式与行为红线
-        character_cards = (loop.world_setting or {}).get("character_cards") if loop.world_setting else None
+        # character_cards 在番茄 preset 落在 world_setting 顶层；这里兼容 novel_setting 下的写法，
+        # 两处都空但世界观本身是番茄格式（有 world_rules）时，明确告警，避免"以为注入了其实是空"的静默失效。
+        character_cards = None
+        if loop.world_setting:
+            character_cards = loop.world_setting.get("character_cards") or (
+                loop.get_novel_setting().get("character_cards") if isinstance(loop.get_novel_setting(), dict) else None
+            )
         cards_card = _build_character_cards(character_cards)
+        if not cards_card and world_rules:
+            print("⚠ 未找到 character_cards，人设卡注入已跳过（world_setting 顶层与 novel_setting 下均无）")
         if cards_card:
             draft_story_context = (
                 f"【人设卡（写每句对白/每个动作前先自检：他会这么说/这么做吗？违反即改）】\n{cards_card}\n\n"
@@ -174,11 +248,9 @@ def run_chapter_generation(loop, outline_override: str = "") -> Dict[str, Any]:
                             if _entry.get("chapter_num") == loop.current_chapter_num:
                                 effective_override = _entry.get("user_override", "")
                         break
-        if effective_override:
-            draft_story_context = (
-                f"【本章细化大纲（作者审定版，请严格按此创作）】\n{effective_override}\n\n"
-                f"【剧情历史摘要】\n{draft_story_context}"
-            )
+        # 注意：effective_override 只通过 plot_data_for_draft["author_approved_outline"] 单点注入
+        # （DraftSmith 内部已把它顶到 story_history 最前），此处不再拼进 draft_story_context，
+        # 避免同一份 override 在 prompt 里重复出现（见修复项 R2）。
         previous_chapter_ending = _build_previous_chapter_ending(loop)
         tracker.phase("context_prepared")
 
@@ -210,8 +282,8 @@ def run_chapter_generation(loop, outline_override: str = "") -> Dict[str, Any]:
         print(f"✓ 正文初稿已生成: {chapter_title}")
 
         # 审核前自动修正已知词汇违规，省去因称谓问题触发的全章重写
-        _wr = (loop.world_setting or {}).get("novel_setting", {}).get("world_rules") if loop.world_setting else None
-        raw_text, _fixes = _apply_vocab_corrections(raw_text, _wr)
+        # world_rules 已在本函数顶部提取一次，复用即可（R5，避免一章内多处重复提取）。
+        raw_text, _fixes = _apply_vocab_corrections(raw_text, world_rules, book_dir=loop.book_dir)
         if _fixes:
             print(f"✓ 词汇自动修正 {len(_fixes)} 处: {_fixes}")
 
@@ -220,6 +292,8 @@ def run_chapter_generation(loop, outline_override: str = "") -> Dict[str, Any]:
         audit_passed, raw_text, chapter_title, plot_data, plot_data_for_draft = _run_audit_phase(
             loop, raw_text, chapter_title, chapter_outline, plot_analysis, plot_data_for_draft,
             draft_story_context, plot_story_context, plot_data, previous_chapter_ending, tracker,
+            effective_override=effective_override,
+            world_rules=world_rules,
         )
         if not audit_passed:
             raise RuntimeError("章节生成失败，已重试 3 次")
@@ -324,6 +398,8 @@ def _plot_data_for_draft(loop, chapter_outline: dict) -> dict:
         "chapter_num": chapter_outline.get("chapter_num", loop.current_chapter_num),
         "expected_reader_reaction": chapter_outline.get("expected_reader_reaction", ""),
         "emotional_tone": chapter_outline.get("emotional_tone", ""),
+        # C5：chapter_cliffhanger 是细纲里"计划的"章末悬念目标，供本章营造用；
+        # 与"上一章实际正文末句"（previous_chapter_ending）不同——后者才是唯一硬承接源。
         "chapter_cliffhanger": chapter_outline.get("cliffhanger", ""),
     }
 
@@ -508,9 +584,16 @@ def _build_specific_asset_request_payload(
         ],
     }
     return {
-        "world_setting_summary": _build_world_setting_summary(loop.get_novel_setting()),
+        "world_setting_summary": build_world_setting_summary(loop.get_novel_setting()),
         "current_power_level": current_power_level,
-        "existing_assets_summary": _build_existing_assets_summary(db_state),
+        "existing_assets_summary": build_existing_assets_summary(db_state),
+        # known_locations：番茄/女频 preset 的 addon_prompt 有 {known_locations} 占位符（供"地点引用规则"
+        # 告知模型有哪些已建地点ID可复用、避免幽灵地点）。当前章补元素路径必须传，否则 str.format 抛 KeyError。
+        "known_locations": [
+            f"{loc.get('id','')}（{loc.get('name','')}）"
+            for loc in db_state.get("locations", []) or []
+            if isinstance(loc, dict) and loc.get("id")
+        ],
         "task_mode": "SPECIFIC_ASSET",
         "request_payload": json.dumps(request_payload, ensure_ascii=False, indent=2),
     }
@@ -586,158 +669,24 @@ def _extract_continuity_missing_assets(continuity_data: dict[str, Any]) -> dict[
     }
 
 
-def _build_world_setting_summary(world_setting: dict[str, Any]) -> str:
-    background = world_setting.get("world_background", {}) or {}
-    expectation = world_setting.get("reader_expectation", {}) or {}
-    golden_finger = world_setting.get("golden_finger", {}) or {}
-    parts = [
-        f"世界背景：{background.get('description', '')}",
-        f"核心资源：{background.get('core_resource', '')}",
-        f"金手指：{golden_finger.get('name', '')} - {golden_finger.get('mechanism', '')}",
-        f"前期看点：{expectation.get('early_stage_highlights', '')}",
-    ]
-    return "\n".join(part for part in parts if part.strip())
-
-
-def _build_existing_assets_summary(db_state: dict[str, Any]) -> str:
-    protagonist = db_state.get("protagonist", {}) or {}
-    lines = []
-    if protagonist:
-        lines.append(f"主角：{protagonist.get('name', '')} @ {protagonist.get('current_status', {}).get('location_id', '')}")
-    if db_state.get("supporting_characters"):
-        names = ", ".join(char.get("name", "") for char in db_state["supporting_characters"][:8] if char.get("name"))
-        if names:
-            lines.append(f"已有配角：{names}")
-    if db_state.get("villains"):
-        names = ", ".join(char.get("name", "") for char in db_state["villains"][:8] if char.get("name"))
-        if names:
-            lines.append(f"已有反派：{names}")
-    if db_state.get("locations"):
-        names = ", ".join(loc.get("name", "") for loc in db_state["locations"][:8] if loc.get("name"))
-        if names:
-            lines.append(f"已有地点：{names}")
-    if db_state.get("items"):
-        names = ", ".join(item.get("name", "") for item in db_state["items"][:8] if item.get("name"))
-        if names:
-            lines.append(f"已有物品：{names}")
-    return "\n".join(lines)
-
-
 def _normalize_specific_addon_assets(loop, db_state: dict, chapter_outline: dict, addon_raw: dict[str, Any]) -> dict[str, Any]:
-    normalized = {
-        "supporting_characters": [],
-        "villains": [],
-        "locations": [],
-        "items": [],
-    }
-    if not isinstance(addon_raw, dict):
-        return normalized
-
+    """当前章补件归一化：委托统一实现（utils.asset_normalize），采用 current_chapter 落位策略
+    （新物品归主角持有），角色地点解析失败时兜底到本章地点。幽灵地点统一落空（见 C4）。"""
     chapter_location_id = str(chapter_outline.get("location_id", "")).strip() or None
     protagonist_id = str((db_state.get("protagonist", {}) or {}).get("id", "")).strip() or None
-    main_villain_id = str((loop.volume_plan or {}).get("main_villain_id", "")).strip()
-
-    new_location_ids = []
-    for loc in addon_raw.get("new_locations", []) or []:
-        loc_id = str(loc.get("id", "")).strip()
-        if not loc_id:
-            continue
-        new_location_ids.append(loc_id)
-        normalized["locations"].append(
-            {
-                "id": loc_id,
-                "name": loc.get("name", ""),
-                "type": loc.get("type", ""),
-                "description": loc.get("description", ""),
-                "key_features": [value for value in [loc.get("danger_level", "")] if value],
-            }
-        )
-
-    for char in addon_raw.get("new_characters", []) or []:
-        char_id = str(char.get("id", "")).strip()
-        if not char_id:
-            continue
-        current_status = {
-            "stats": char.get("stats", {}) or {},
-            "state": "active",
-            "location_id": _resolve_location_id(char.get("initial_location_id"), new_location_ids) or chapter_location_id,
-            "inventory_ids": [],
-        }
-        base = {
-            "id": char_id,
-            "name": char.get("name", ""),
-            "role": char.get("role", ""),
-            "gender": char.get("gender", ""),
-            "age": char.get("age", 0),
-            "core_archetype": char.get("identity", "") or char.get("role", ""),
-            "personality_tags": char.get("personality_tags", []) or [],
-            "appearance": char.get("appearance", ""),
-            "current_status": current_status,
-        }
-        if _is_villain_character(char, main_villain_id):
-            normalized["villains"].append(
-                {
-                    **base,
-                    "catchphrase": char.get("catchphrase", ""),
-                    "type": "MiniBoss" if char_id == main_villain_id else "Fodder",
-                    "hatred_source": char.get("identity", "") or char.get("role", ""),
-                    "fate_prediction": char.get("fate_prediction", "待定"),
-                }
-            )
-        else:
-            normalized["supporting_characters"].append(
-                {
-                    **base,
-                    "catchphrase": char.get("catchphrase", ""),
-                    "function_in_plot": char.get("role", ""),
-                    "relationship_to_protagonist": char.get("relationship_to_protagonist", "待定"),
-                }
-            )
-
-    for item in addon_raw.get("new_items", []) or []:
-        item_id = str(item.get("id", "")).strip()
-        if not item_id:
-            continue
-        normalized["items"].append(
-            {
-                "id": item_id,
-                "name": item.get("name", ""),
-                "type": item.get("type", ""),
-                "rarity": item.get("rarity", ""),
-                "effect_description": item.get("effect", ""),
-                "placement": {
-                    "type": "inventory_item" if protagonist_id else "world_object",
-                    "location_id": None if protagonist_id else (_resolve_location_id(item.get("location_id"), new_location_ids) or chapter_location_id),
-                    "owner_id": protagonist_id,
-                },
-            }
-        )
-
-    return normalized
-
-
-def _resolve_location_id(raw_value: Any, known_location_ids: list[str]) -> str | None:
-    if raw_value is None:
-        return None
-    text = str(raw_value).strip()
-    if not text:
-        return None
-    if text in known_location_ids:
-        return text
-    for loc_id in known_location_ids:
-        if loc_id and loc_id in text:
-            return loc_id
-    return text
-
-
-def _is_villain_character(char: dict[str, Any], main_villain_id: str) -> bool:
-    char_id = str(char.get("id", "")).strip()
-    if main_villain_id and char_id == main_villain_id:
-        return True
-    role_text = " ".join(
-        str(char.get(key, "")) for key in ("role", "identity", "name")
-    ).lower()
-    return any(token in role_text for token in ("villain", "boss", "反派", "敌", "仇"))
+    existing_location_ids = [
+        str(loc.get("id", "")).strip()
+        for loc in db_state.get("locations", []) or []
+        if str(loc.get("id", "")).strip()
+    ]
+    return normalize_addon_assets(
+        addon_raw,
+        main_villain_id=str((loop.volume_plan or {}).get("main_villain_id", "")).strip(),
+        protagonist_id=protagonist_id,
+        existing_location_ids=existing_location_ids,
+        placement_policy="current_chapter",
+        char_location_fallback=chapter_location_id,
+    )
 
 
 def _merge_db_state_for_asset_check(db_state: dict, updates: dict[str, Any]) -> dict:
@@ -867,19 +816,74 @@ def _save_plot_arc_files(loop, plot_data: dict) -> str:
     return range_file.name
 
 
+def review_plot_arc(
+    plot_data: dict,
+    *,
+    novel_setting: dict,
+    db_state: dict,
+    world_setting: dict | None,
+    volume_plan: dict,
+    volume_progress: dict,
+    story_history: str,
+    genre: str,
+) -> Tuple[bool, str]:
+    """对一整批细纲(plot_arc)做审核，供三条细纲生成路径复用：
+    毒舌书评人(SimulatedReader, review_stage="plot_arc")：检查是否与当前卷阶段匹配、承接既有剧情、
+    为后续数章提供明确推进，并核查爽点手段是否与前文雷同。
+    注：不调 ContinuityKeeper——它的 prompt 是审【正文】的，审细纲会误判 FAIL（详见函数末注释）。
+    返回 (是否通过, 未过时的反馈文本)。细纲阶段不应用 database_updates。"""
+    plot_arc = plot_data.get("plot_arc", []) or []
+    if not plot_arc:
+        return False, "细纲为空"
+
+    review_data = run_reader_review(
+        review_stage="plot_arc",
+        genre=genre,
+        content_to_review=plot_data,
+        context_payload={
+            "world_setting": novel_setting,
+            "db_state": db_state,
+            "story_context": story_history,
+            "volume_plan": volume_plan,
+            "volume_progress": volume_progress,
+        },
+        evaluation_focus="检查剧情大纲是否与当前卷阶段匹配、承接既有剧情、并为接下来数章提供明确推进；"
+        "并核查本批爽点兑现手段是否与 story_context 里『近期已用爽点手段』雷同、是否换汤不换药——"
+        "若连续多章用同一种破局套路（如反复开外挂精准锁定→碾压），在 improvement_suggestions 指出应换用的手段类型。",
+    )
+    if not is_review_passed(review_data):
+        return False, _build_review_feedback_text(review_data)
+
+    # 细纲阶段只用 SimulatedReader（review_stage="plot_arc"）审跨卷/承接/推进/爽点去重。
+    # 不再调 ContinuityKeeper：它的 prompt 是为审【正文】设计的（查对话归属、节奏、人设情绪、物理逻辑），
+    # 把整批 plot_arc 的 JSON 塞进 generated_text 属误用，ContinuityKeeper 会正确识别"这不是正文"并稳定判 FAIL，
+    # 导致细纲阶段 3 次重试全挂、卡死生成。ContinuityKeeper 回归本职，只在正文阶段(_run_audit_phase)审 raw_text。
+    print("✓ 细纲审核通过（SimulatedReader）")
+    return True, ""
+
+
 def _ensure_plot_arc(loop, full_story_history: str) -> Tuple[dict, str, dict]:
     plot_data: dict = {}
     # 检查：如果 plot_arc 为空，或当前章节索引已超过已生成大纲的范围，则需要生成新的 plot_arc
     if not loop.plot_arc or loop.plot_arc_index >= len(loop.plot_arc):
+        # 防御：生成 plot_arc 前必须已建元素，否则 PlotEngineer 无真实角色/地点 ID 可用，
+        # 会自造语义占位 ID（female_lead 等），与后续真实 ID 对不上、触发补元素死循环。
+        # 堵住 UI 闸口之外的代码级路径（含 book_loader 兜底生成）。
+        if not str((loop.db.get_state().get("protagonist", {}) or {}).get("id", "")).strip():
+            raise RuntimeError(
+                "数据库尚无初始元素（缺 protagonist），无法生成章节细纲。"
+                "请先完成「确认并生成元素+第一卷」再生成细纲/正文。"
+            )
+        batch_chapters = _batch_chapters_for_current_stage(loop)
         if loop.plot_arc_index >= len(loop.plot_arc):
-            print(f"✓ 已用完当前 plot_arc（已使用 {len(loop.plot_arc)} 章），调用剧情工程师生成下一段 {PLOT_ARC_CHAPTER_COUNT} 章大纲...")
+            print(f"✓ 已用完当前 plot_arc（已使用 {len(loop.plot_arc)} 章），调用剧情工程师生成本阶段 {batch_chapters} 章细纲...")
         else:
-            print("✓ 当前没有可用的 plot_arc，调用剧情工程师生成...")
+            print(f"✓ 当前没有可用的 plot_arc，调用剧情工程师生成本阶段 {batch_chapters} 章细纲...")
         plot_analysis = ""
         feedback_text = ""
         review_passed = False
         for attempt in range(3):
-            volume_progress = build_volume_progress(loop.volume_plan or {}, loop.current_chapter_num)
+            volume_progress = _volume_progress(loop)
             plot_engineer = PlotEngineer(
                 world_setting=loop.get_novel_setting(),
                 db_state=loop.db.get_state(),
@@ -888,6 +892,7 @@ def _ensure_plot_arc(loop, full_story_history: str) -> Tuple[dict, str, dict]:
                 volume_progress=volume_progress,
                 current_chapter_num=loop.current_chapter_num,
                 review_feedback=feedback_text,
+                batch_chapters=batch_chapters,
             )
             plot_result = plot_engineer.run()
             plot_data = _load_plot_data_from_result(plot_result, loop.current_chapter_num)
@@ -900,43 +905,23 @@ def _ensure_plot_arc(loop, full_story_history: str) -> Tuple[dict, str, dict]:
                 print(f"⚠ 情景工程师返回了空大纲，重试 {attempt + 1}/3：{excerpt}")
                 continue
 
-            review_data = run_reader_review(
-                review_stage="plot_arc",
+            passed, feedback = review_plot_arc(
+                plot_data,
+                novel_setting=loop.get_novel_setting(),
+                db_state=loop.db.get_state(),
+                world_setting=loop.world_setting,
+                volume_plan=loop.volume_plan or {},
+                volume_progress=volume_progress,
+                story_history=full_story_history,
                 genre=resolve_book_genre(loop.world_setting),
-                content_to_review=plot_data,
-                context_payload={
-                    "world_setting": loop.get_novel_setting(),
-                    "db_state": loop.db.get_state(),
-                    "story_context": full_story_history,
-                    "volume_plan": loop.volume_plan or {},
-                    "volume_progress": volume_progress,
-                },
-                evaluation_focus="检查剧情大纲是否与当前卷阶段匹配，是否承接既有剧情，并为接下来的十章提供明确推进。",
             )
-            if is_review_passed(review_data):
-                # 毒舌书评人通过后，对当前章大纲再跑连贯性检查
-                current_outline = loop.plot_arc[0] if loop.plot_arc else {}
-                print("\n[J] 连贯性守门员正在检查大纲逻辑...")
-                continuity_result = ContinuityKeeper(
-                    db_state=loop.db.get_state(),
-                    chapter_outline=json.dumps(current_outline, ensure_ascii=False),
-                    generated_text=json.dumps(current_outline, ensure_ascii=False),
-                ).run()
-                if isinstance(continuity_result, dict) and continuity_result.get("audit_result") == "FAIL":
-                    print(f"⚠ 大纲连贯性检查未通过：{continuity_result.get('review_comments','')[:120]}")
-                    cont_feedback = continuity_result.get("review_comments", "")
-                    feedback_text = (feedback_text + "\n" + cont_feedback).strip()
-                    loop.plot_arc = []
-                    loop.plot_arc_index = 0
-                    print(f"  → 重新生成大纲...")
-                    continue
-                print("✓ 大纲连贯性检查通过")
+            if passed:
                 review_passed = True
                 break
             loop.plot_arc = []
             loop.plot_arc_index = 0
-            feedback_text = _build_review_feedback_text(review_data)
-            print(f"⚠ 大纲审核未通过，重试 {attempt + 1}/3：{review_data.get('review_summary', '无反馈')}")
+            feedback_text = feedback
+            print(f"⚠ 细纲审核未通过，重试 {attempt + 1}/3：{feedback[:120]}")
 
         if not loop.plot_arc or not review_passed:
             raise RuntimeError("情景工程师未生成有效的剧情大纲")
@@ -1011,10 +996,17 @@ def _run_audit_phase(
     plot_data: dict,
     previous_chapter_ending: str,
     tracker: GenerationStateTracker | None = None,
+    effective_override: str = "",
+    world_rules: dict | None = None,
 ) -> Tuple[bool, str, str, dict, dict]:
     max_retries = 3
     retry_count = 0
     audit_passed = False
+    # 审核视图与生成对象对齐：正文按 author_approved_outline(override) 创作时，
+    # 审核也必须看到 override，否则毒舌书评人/连贯性守门员会拿旧 plot_points 校验新正文（见修复项 C2）。
+    review_outline = chapter_outline
+    if effective_override:
+        review_outline = {**chapter_outline, "author_approved_outline": effective_override}
     # 跟踪历次草稿里评分最高的一版，供重试耗尽后"降级接受"，避免单章卡死整卷
     best_text = raw_text
     best_title = chapter_title
@@ -1029,14 +1021,16 @@ def _run_audit_phase(
             genre=resolve_book_genre(loop.world_setting),
             content_to_review=raw_text,
             context_payload={
-                "chapter_outline": chapter_outline,
+                "chapter_outline": review_outline,
                 "plot_analysis": plot_analysis,
                 "plot_data": plot_data,
                 "story_context": full_story_history,
                 "previous_chapter_ending": previous_chapter_ending,
                 "chapter_cliffhanger": chapter_outline.get("cliffhanger", ""),
             },
-            evaluation_focus="检查正文是否兑现当前章大纲、承接既有剧情、并提供足够的阅读快感与追更欲。",
+            evaluation_focus="检查正文是否兑现当前章大纲、承接既有剧情、并提供足够的阅读快感与追更欲；"
+            "并核查本章爽点兑现手段是否与 story_context 里『近期已用爽点手段』雷同——"
+            "若又是同一种破局套路（如再次开外挂精准锁定→碾压打脸），指出并要求换用不同手段。",
         ) or {"decision": "PASS", "score": 3}
 
         decision = review_data.get("decision", "PASS")
@@ -1087,10 +1081,13 @@ def _run_audit_phase(
         print("\n[J] 连贯性守门员正在检查逻辑...")
         if tracker:
             tracker.phase("continuity_check", "running", {"attempt": retry_count + 1})
-        _wr = (loop.world_setting or {}).get("novel_setting", {}).get("world_rules") if loop.world_setting else None
+        # world_rules 由调用方一次提取后传入（R5）；兜底再取一次以兼容旧调用。
+        _wr = world_rules if world_rules is not None else (
+            (loop.world_setting or {}).get("novel_setting", {}).get("world_rules") if loop.world_setting else None
+        )
         continuity_keeper = ContinuityKeeper(
             db_state=loop.db.get_state(),
-            chapter_outline=json.dumps(chapter_outline, ensure_ascii=False),
+            chapter_outline=json.dumps(review_outline, ensure_ascii=False),
             generated_text=raw_text,
             world_rules=_wr,
         )
@@ -1207,6 +1204,8 @@ def _run_writeback(loop, chapter_title: str, raw_text: str, chapter_outline: dic
 
     plot_threads = lore_data.get("plot_threads", {})
     opened_threads = plot_threads.get("opened", [])
+    # C5：loop.cliffhanger 写入 story_memory.last_cliffhanger，仅用于跨卷/续写恢复时的"下一章该承接什么"提示，
+    # 不作为同一次连续生成里的硬承接（连续生成靠 previous_chapter_ending 读实际正文末句）。
     if opened_threads:
         loop.cliffhanger = opened_threads[-1].get("description", "")
     else:
@@ -1247,7 +1246,7 @@ def _sanitize_lore_roadmap_updates(loop, lore_data: dict[str, Any]) -> None:
         lore_data["roadmap_updates"] = {"completed_stage_indexes": []}
         return
 
-    progress = build_volume_progress(loop.volume_plan or {}, loop.current_chapter_num)
+    progress = _volume_progress(loop)
     current_stage = progress.get("current_stage") if isinstance(progress, dict) else None
     current_stage_index = current_stage.get("stage_index") if isinstance(current_stage, dict) else len(roadmap)
     current_stage_index = _coerce_int(current_stage_index, len(roadmap))

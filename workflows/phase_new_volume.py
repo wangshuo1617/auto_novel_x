@@ -11,9 +11,12 @@ from utils.book_artifacts import (
     parse_plot_range_identity,
     plot_arc_artifact_path,
     resolve_book_genre,
+    volume_outline_for,
     write_json_file,
 )
 from workflows.review_utils import is_review_passed, run_reader_review
+from utils.asset_normalize import normalize_addon_assets
+from utils.asset_summaries import build_world_setting_summary, build_existing_assets_summary
 
 
 def _trim_orphan_plot_arc(loop) -> None:
@@ -76,6 +79,7 @@ def run_new_volume(loop) -> None:
             volume_num=loop.current_volume_num,
             review_feedback=feedback_text,
             target_chapters=loop._target_chapters_for_volume(loop.current_volume_num),
+            volume_outline=volume_outline_for(loop.world_setting, loop.current_volume_num),
         )
         volume_result = arc_director.run()
         if not isinstance(volume_result, dict):
@@ -132,8 +136,11 @@ def _run_volume_asset_addon(loop) -> None:
             for loc in db_state.get("locations", []) or []
             if str(loc.get("id", "")).strip()
         ]
-        normalized_assets = _normalize_addon_assets(
-            addon_raw, loop.volume_plan or {}, existing_location_ids=existing_location_ids
+        normalized_assets = normalize_addon_assets(
+            addon_raw,
+            main_villain_id=str((loop.volume_plan or {}).get("main_villain_id", "")).strip(),
+            existing_location_ids=existing_location_ids,
+            placement_policy="volume_reserve",
         )
         review_data = run_reader_review(
             review_stage="element_design",
@@ -194,174 +201,17 @@ def _build_volume_addon_prompt_payload(loop, db_state: dict[str, Any]) -> dict[s
         ],
     }
     return {
-        "world_setting_summary": _build_world_setting_summary(loop.get_novel_setting()),
+        "world_setting_summary": build_world_setting_summary(loop.get_novel_setting()),
         "current_power_level": current_power_level,
-        "existing_assets_summary": _build_existing_assets_summary(db_state),
+        "existing_assets_summary": build_existing_assets_summary(db_state),
+        # known_locations：番茄/女频 preset 的 addon_prompt 有 {known_locations} 顶层占位符
+        # （供"地点引用规则"告知已建地点ID可复用、避免幽灵地点）。缺它 str.format 会抛 KeyError。
+        # 与当前章补元素路径一致，用 id（名） 形式，便于模型引用真实地点 ID。
+        "known_locations": [
+            f"{loc.get('id','')}（{loc.get('name','')}）"
+            for loc in db_state.get("locations", []) or []
+            if loc.get("id")
+        ],
         "task_mode": "NEW_VOLUME_BATCH",
         "request_payload": json.dumps(request_payload, ensure_ascii=False, indent=2),
     }
-
-
-def _build_world_setting_summary(world_setting: dict[str, Any]) -> str:
-    background = world_setting.get("world_background", {}) or {}
-    expectation = world_setting.get("reader_expectation", {}) or {}
-    golden_finger = world_setting.get("golden_finger", {}) or {}
-    parts = [
-        f"世界背景：{background.get('description', '')}",
-        f"核心资源：{background.get('core_resource', '')}",
-        f"金手指：{golden_finger.get('name', '')} - {golden_finger.get('mechanism', '')}",
-        f"前期看点：{expectation.get('early_stage_highlights', '')}",
-    ]
-    return "\n".join(part for part in parts if part.strip())
-
-
-def _build_existing_assets_summary(db_state: dict[str, Any]) -> str:
-    protagonist = db_state.get("protagonist", {}) or {}
-    lines = []
-    if protagonist:
-        lines.append(f"主角：{protagonist.get('name', '')} @ {protagonist.get('current_status', {}).get('location_id', '')}")
-    if db_state.get("supporting_characters"):
-        names = ", ".join(char.get("name", "") for char in db_state["supporting_characters"][:8] if char.get("name"))
-        if names:
-            lines.append(f"已有配角：{names}")
-    if db_state.get("villains"):
-        names = ", ".join(char.get("name", "") for char in db_state["villains"][:8] if char.get("name"))
-        if names:
-            lines.append(f"已有反派：{names}")
-    if db_state.get("locations"):
-        names = ", ".join(loc.get("name", "") for loc in db_state["locations"][:8] if loc.get("name"))
-        if names:
-            lines.append(f"已有地点：{names}")
-    if db_state.get("items"):
-        names = ", ".join(item.get("name", "") for item in db_state["items"][:8] if item.get("name"))
-        if names:
-            lines.append(f"已有物品：{names}")
-    return "\n".join(lines)
-
-
-def _normalize_addon_assets(
-    addon_raw: dict[str, Any],
-    volume_plan: dict[str, Any],
-    existing_location_ids: list[str] | None = None,
-) -> dict[str, Any]:
-    normalized = {
-        "supporting_characters": [],
-        "villains": [],
-        "locations": [],
-        "items": [],
-    }
-    if not isinstance(addon_raw, dict):
-        return normalized
-
-    # 已存在于数据库的地点ID，用于校验角色/物品引用是否为真实地点
-    existing_ids = set(existing_location_ids or [])
-
-    new_location_ids = []
-    for loc in addon_raw.get("new_locations", []) or []:
-        loc_id = str(loc.get("id", "")).strip()
-        if not loc_id:
-            continue
-        new_location_ids.append(loc_id)
-        normalized["locations"].append(
-            {
-                "id": loc_id,
-                "name": loc.get("name", ""),
-                "type": loc.get("type", ""),
-                "description": loc.get("description", ""),
-                "key_features": [value for value in [loc.get("danger_level", "")] if value],
-            }
-        )
-
-    # 有效地点 = 本次新建 + 数据库已有。引用其它ID一律视为幽灵地点，落位置空。
-    valid_location_ids = new_location_ids + [lid for lid in existing_ids if lid not in new_location_ids]
-
-    main_villain_id = str(volume_plan.get("main_villain_id", "")).strip()
-    for char in addon_raw.get("new_characters", []) or []:
-        char_id = str(char.get("id", "")).strip()
-        if not char_id:
-            continue
-        current_status = {
-            "stats": char.get("stats", {}) or {},
-            "state": "active",
-            "location_id": _resolve_location_id(char.get("initial_location_id"), valid_location_ids),
-            "inventory_ids": [],
-        }
-        base = {
-            "id": char_id,
-            "name": char.get("name", ""),
-            "role": char.get("role", ""),
-            "gender": char.get("gender", ""),
-            "age": char.get("age", 0),
-            "core_archetype": char.get("identity", "") or char.get("role", ""),
-            "personality_tags": char.get("personality_tags", []) or [],
-            "appearance": char.get("appearance", ""),
-            "current_status": current_status,
-        }
-        if _is_villain_character(char, main_villain_id):
-            normalized["villains"].append(
-                {
-                    **base,
-                    "catchphrase": char.get("catchphrase", ""),
-                    "type": "MiniBoss" if char_id == main_villain_id else "Fodder",
-                    "hatred_source": char.get("identity", "") or char.get("role", ""),
-                    "fate_prediction": char.get("fate_prediction", "待定"),
-                }
-            )
-        else:
-            normalized["supporting_characters"].append(
-                {
-                    **base,
-                    "catchphrase": char.get("catchphrase", ""),
-                    "function_in_plot": char.get("role", ""),
-                    "relationship_to_protagonist": char.get("relationship_to_protagonist", "待定"),
-                }
-            )
-
-    for item in addon_raw.get("new_items", []) or []:
-        item_id = str(item.get("id", "")).strip()
-        if not item_id:
-            continue
-        normalized["items"].append(
-            {
-                "id": item_id,
-                "name": item.get("name", ""),
-                "type": item.get("type", ""),
-                "rarity": item.get("rarity", ""),
-                "effect_description": item.get("effect", ""),
-                "placement": {
-                    "type": "world_object",
-                    "location_id": _resolve_location_id(item.get("location_id"), valid_location_ids),
-                    "owner_id": None,
-                },
-            }
-        )
-
-    return normalized
-
-
-def _resolve_location_id(raw_value: Any, known_location_ids: list[str]) -> str | None:
-    """把引用解析为真实地点ID。若引用的地点既不在新建列表也不在已有库中，
-    视为幽灵地点，返回 None（落位置空），避免写库时外键失败、整批资产回滚。"""
-    if raw_value is None:
-        return None
-    text = str(raw_value).strip()
-    if not text:
-        return None
-    if text in known_location_ids:
-        return text
-    for loc_id in known_location_ids:
-        if loc_id and loc_id in text:
-            return loc_id
-    # 幽灵地点：不在任何有效地点中，落位置空而非返回不存在的ID
-    return None
-
-
-def _is_villain_character(char: dict[str, Any], main_villain_id: str) -> bool:
-    char_id = str(char.get("id", "")).strip()
-    if main_villain_id and char_id == main_villain_id:
-        return True
-    role_text = " ".join(
-        str(char.get(key, "")) for key in ("role", "identity", "name")
-    ).lower()
-    return any(token in role_text for token in ("villain", "boss", "反派", "敌", "仇"))
-

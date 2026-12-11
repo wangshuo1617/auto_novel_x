@@ -16,6 +16,8 @@ from utils.book_artifacts import (
     parse_lore_identity,
     parse_chapter_identity,
     parse_volume_plan_number,
+    resolve_book_genre,
+    volume_outline_for,
     write_json_file,
 )
 from utils.story_context import build_volume_progress, merge_lore_into_story_memory, normalize_story_memory, story_context_for_plot, story_memory_path
@@ -189,30 +191,58 @@ def _load_or_build_plot_arc(loop, book_dir: Path) -> None:
 
     print("✓ 未找到匹配当前卷章的 plot_arc 缓存，尝试使用剧情工程师生成 plot_arc...")
     try:
-        volume_progress = build_volume_progress(loop.volume_plan or {}, loop.current_chapter_num)
+        from workflows.chapter_pipeline import review_plot_arc, _volume_target_chapters
+        volume_progress = build_volume_progress(loop.volume_plan or {}, loop.current_chapter_num, target_chapters=_volume_target_chapters(loop))
+        story_history = story_context_for_plot(loop.story_memory)
+        plot_data = {}
+        feedback_text = ""
+        passed = False
         # 必须在书籍绑定的 prompt 预设上下文内生成，否则会回退到 default 预设
         with use_prompt_preset(getattr(loop, "prompt_preset_id", None)):
-            plot_engineer = PlotEngineer(
-                world_setting=loop.get_novel_setting(),
-                db_state=loop.db.get_state(),
-                story_history=story_context_for_plot(loop.story_memory),
-                volume_plan=loop.volume_plan or {},
-                volume_progress=volume_progress,
-                current_chapter_num=loop.current_chapter_num,
-            )
-            plot_result = plot_engineer.run()
-        if not isinstance(plot_result, dict):
-            raise ValueError("PlotEngineer 必须返回 JSON 对象")
-        plot_data = plot_result
-        # 强制把章节号对齐到当前章起（模型常把 current_chapter_num 误解成"从下一章排"，
-        # 导致跳章、留数据缺口）
-        _renumber_plot_arc_from(plot_data, loop.current_chapter_num)
-        plot_data["volume_progress"] = volume_progress
-        plot_data["volume_num"] = loop.current_volume_num
+            for attempt in range(3):
+                plot_engineer = PlotEngineer(
+                    world_setting=loop.get_novel_setting(),
+                    db_state=loop.db.get_state(),
+                    story_history=story_history,
+                    volume_plan=loop.volume_plan or {},
+                    volume_progress=volume_progress,
+                    current_chapter_num=loop.current_chapter_num,
+                    review_feedback=feedback_text,
+                )
+                plot_result = plot_engineer.run()
+                if not isinstance(plot_result, dict):
+                    raise ValueError("PlotEngineer 必须返回 JSON 对象")
+                plot_data = plot_result
+                # 强制把章节号对齐到当前章起（模型常把 current_chapter_num 误解成"从下一章排"，
+                # 导致跳章、留数据缺口）
+                _renumber_plot_arc_from(plot_data, loop.current_chapter_num)
+                plot_data["volume_progress"] = volume_progress
+                plot_data["volume_num"] = loop.current_volume_num
+                if not (plot_data.get("plot_arc") or []):
+                    feedback_text = "上一版细纲为空，请重新生成完整细纲。"
+                    print(f"⚠ 细纲为空，重试 {attempt + 1}/3")
+                    continue
+                # 补审核：毒舌书评人 + 连贯性守门员（审整批）
+                passed, feedback_text = review_plot_arc(
+                    plot_data,
+                    novel_setting=loop.get_novel_setting(),
+                    db_state=loop.db.get_state(),
+                    world_setting=loop.world_setting,
+                    volume_plan=loop.volume_plan or {},
+                    volume_progress=volume_progress,
+                    story_history=story_history,
+                    genre=resolve_book_genre(loop.world_setting),
+                )
+                if passed:
+                    break
+                print(f"⚠ 加载时细纲审核未通过，重试 {attempt + 1}/3：{feedback_text[:120]}")
 
         loop.plot_arc = plot_data.get("plot_arc", []) or []
         loop.plot_arc_index = 0
         if loop.plot_arc:
+            if not passed:
+                # 兜底路径不硬失败，避免加载即崩；但醒目告警提示人工复核
+                print("⚠⚠ 加载时细纲重试 3 次仍未通过审核，暂保留最后一版继续，建议在产物编辑 tab【重新生成】该段细纲。")
             try:
                 range_file = _ensure_plot_arc_range_file(loop, plot_data)
                 print(f"✓ 已生成并保存 {range_file.name}（{len(loop.plot_arc)} 条）")
@@ -249,11 +279,17 @@ def _load_volume_plan(loop, book_dir: Path, chapter_files) -> None:
     latest_volume_from_chapters = max(chapter_volumes, default=0)
 
     if volume_files:
-        max_volume_num = max(parse_volume_plan_number(volume_file) or 0 for volume_file in volume_files)
-        max_volume_num = max(max_volume_num, latest_volume_from_chapters or 0)
-
-        loop.current_volume_num = max_volume_num
-        print(f"✓ 检测到已有 {max_volume_num} 卷，当前在第 {loop.current_volume_num} 卷")
+        # 当前卷号以【已写章节】为准，而非卷计划文件的最大编号。
+        # 原因：新的"逐卷预先审核全部分卷"功能会让 volume_1..N_plan.json 提前全部落盘，
+        # 此时 max(卷计划号) ≠ 实际写作进度。若按最大卷计划号定位，会把一章未写的书
+        # 误判到最后一卷、从该卷第1章写起（卷号跳跃 bug）。卷计划文件只表示"计划已存在"，
+        # 不代表进度。无任何已写章节时回到第 1 卷。
+        max_plan_num = max(parse_volume_plan_number(volume_file) or 0 for volume_file in volume_files)
+        loop.current_volume_num = latest_volume_from_chapters or 1
+        if latest_volume_from_chapters:
+            print(f"✓ 已有 {max_plan_num} 卷计划，按已写章节定位到第 {loop.current_volume_num} 卷")
+        else:
+            print(f"✓ 已有 {max_plan_num} 卷计划但尚无正文，从第 {loop.current_volume_num} 卷开始")
 
         volume_file = book_dir / f"volume_{loop.current_volume_num}_plan.json"
         if volume_file.exists():
@@ -277,6 +313,7 @@ def _load_volume_plan(loop, book_dir: Path, chapter_files) -> None:
             previous_volume_summary=loop.previous_volume_summary,
             volume_num=loop.current_volume_num,
             target_chapters=loop._target_chapters_for_volume(loop.current_volume_num),
+            volume_outline=volume_outline_for(loop.world_setting, loop.current_volume_num),
         )
         volume_result = arc_director.run()
         if not isinstance(volume_result, dict):

@@ -9,7 +9,9 @@ from agents import ArcDirector, ElementDesigner, WorldArchitect
 from utils.book_artifacts import (
     infer_main_story_goal_from_world_setting,
     load_json_file,
+    per_volume_targets_from_outline,
     volume_count_from_outline,
+    volume_outline_for,
     resolve_book_genre,
     write_json_file,
 )
@@ -17,21 +19,30 @@ from workflows.review_utils import is_review_passed, run_reader_review
 
 
 def _apply_outline_volume_targets(loop) -> None:
-    """把 world_architect 按剧情/感情线自然划分的卷数写入 book_meta，并清空机械等分的
-    per_volume_targets——每卷具体章数不在此定死，改由 arc_director 规划该卷时按 roadmap
-    阶段自然算出，避免出现"一卷强塞上百章"的失真分配。"""
-    vol_count = volume_count_from_outline(loop.world_setting)
+    """把 world_architect 按各卷剧情体量分配的每卷章数(chapter_count)归一化后写入 book_meta 的
+    per_volume_targets（各卷之和=全书总章数，保证篇幅）；同时校正 volume_count。
+    缺 chapter_count 时清空 per_volume_targets，回退由 arc_director 逐卷决定。"""
     meta_path = loop.book_dir / "book_meta.json"
     meta = load_json_file(meta_path, {})
     if not isinstance(meta, dict):
         meta = {}
+    try:
+        total_chapters = int(meta.get("total_chapters") or 0)
+    except (TypeError, ValueError):
+        total_chapters = 0
+
+    vol_count = volume_count_from_outline(loop.world_setting)
+    targets = per_volume_targets_from_outline(loop.world_setting, total_chapters)
+
     if vol_count > 0:
         meta["volume_count"] = vol_count
-    # 清空机械等分结果，让 arc_director 逐卷决定章数（check_volume_complete 读 volume_plan.target_chapters）
-    meta["per_volume_targets"] = []
+    meta["per_volume_targets"] = targets
     write_json_file(meta_path, meta)
-    if vol_count > 0:
-        print(f"✓ 已按剧情大纲划分为 {vol_count} 卷；每卷章数由分卷导演逐卷按剧情规划")
+
+    if targets:
+        print(f"✓ 已按剧情大纲划分为 {len(targets)} 卷，各卷章数预算 {targets}（共{sum(targets)}章）")
+    elif vol_count > 0:
+        print(f"✓ 已按剧情大纲划分为 {vol_count} 卷；大纲未给每卷章数，改由分卷导演逐卷决定")
     else:
         print("⚠ 大纲未提供分卷，卷数由生成过程按剧情推进决定")
 
@@ -56,6 +67,27 @@ def run_initialization(loop) -> None:
     _run_arc_director_first_volume(loop)
 
     print("\n✓ 阶段1完成！")
+
+
+def run_world_only(loop) -> None:
+    """建书拆步①：只生成世界观（含分卷剧情），落盘 world_setting + 重算 per_volume_targets。
+    不建元素、不建第一卷——留给用户审核/编辑分卷剧情后再继续。"""
+    print("=" * 60)
+    print("阶段1a: 创世（世界观 + 分卷剧情，待审核）")
+    print("=" * 60)
+    _run_world_architect(loop)
+    print("\n✓ 世界观与分卷剧情已生成，等待作者审核确认。")
+
+
+def run_elements_and_first_volume(loop) -> None:
+    """建书拆步②：作者确认分卷剧情后，生成初始元素 + 第一卷粗纲。
+    要求 world_setting 已存在并已加载到 loop.world_setting。"""
+    print("=" * 60)
+    print("阶段1b: 元素设计 + 第一卷规划")
+    print("=" * 60)
+    _run_element_designer(loop)
+    _run_arc_director_first_volume(loop)
+    print("\n✓ 元素与第一卷已生成！")
 
 
 def _run_world_architect(loop) -> None:
@@ -188,6 +220,7 @@ def _run_arc_director_first_volume(loop) -> None:
             volume_num=1,
             review_feedback=feedback_text,
             target_chapters=loop._target_chapters_for_volume(1),
+            volume_outline=volume_outline_for(loop.world_setting, 1),
         )
         volume_result = arc_director.run()
         if not isinstance(volume_result, dict):

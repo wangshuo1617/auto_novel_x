@@ -28,16 +28,19 @@ from utils.book_artifacts import (
     parse_lore_identity,
     parse_plot_range_identity,
     parse_volume_plan_number,
+    per_volume_targets_from_outline,
     plot_arc_artifact_path,
     resolve_book_genre,
     resolve_relative_path,
+    volume_count_from_outline,
+    volume_outline_for,
     write_json_file,
     write_text_file,
 )
 from utils.consistency_checker import check_book_consistency
 from utils.database import get_database_for_book
 from utils.generation_state import list_generation_states, reconcile_stale_generation_state
-from utils.llm_logging import list_llm_run_logs
+from utils.llm_logging import list_llm_run_logs, use_llm_log_context
 from utils.prompt_presets import (
     DEFAULT_PROMPT_PRESET_ID,
     create_prompt_preset,
@@ -50,7 +53,12 @@ from utils.prompt_presets import (
 )
 from utils.llm_client import gemini_client, gemini_translate, load_prompt_config
 from utils.story_context import build_volume_progress, empty_story_memory, merge_lore_into_story_memory, story_context_for_draft, story_context_for_plot
-from workflows.phase_initialization import _business_markdown
+from workflows.phase_initialization import (
+    _business_markdown,
+    _apply_outline_volume_targets,
+    run_world_only,
+    run_elements_and_first_volume,
+)
 from workflows.review_utils import is_review_passed, run_reader_review
 from workflows.main_loop import MainLoop
 
@@ -277,16 +285,39 @@ def create_book_with_initialization(
     adopted_concept: dict[str, Any] | None = None,
     log_callback: Callable[[str], None] | None = None,
 ) -> ActionResult:
+    """兼容入口（一步到底）：建世界观 → 直接建元素+第一卷，中间不停顿。
+    前端现走两步（create_book_and_world → finalize_book_setup）。"""
+    world_result = create_book_and_world(
+        output_dir, human_idea, main_story_goal, expected_total_words,
+        chars_per_chapter=chars_per_chapter, trend_analysis_text=trend_analysis_text,
+        prompt_preset_id=prompt_preset_id, adopted_concept=adopted_concept,
+        log_callback=log_callback,
+    )
+    if not world_result.success or not world_result.payload:
+        return world_result
+    book_dir = world_result.payload["book_dir"]
+    return finalize_book_setup(book_dir, prompt_preset_id=prompt_preset_id, log_callback=log_callback)
+
+
+def create_book_and_world(
+    output_dir: str | Path,
+    human_idea: str,
+    main_story_goal: str,
+    expected_total_words: int,
+    chars_per_chapter: int = 0,
+    trend_analysis_text: str = "",
+    prompt_preset_id: str = DEFAULT_PROMPT_PRESET_ID,
+    adopted_concept: dict[str, Any] | None = None,
+    log_callback: Callable[[str], None] | None = None,
+) -> ActionResult:
+    """建书拆步①：建目录、存 meta、只生成世界观（含分卷剧情），停下供审核。不建元素/第一卷。"""
     trend_analysis = {}
     if trend_analysis_text.strip():
         trend_analysis = json.loads(trend_analysis_text)
 
-    # 每章字数：优先用建书时手填值，未填则回退所选预设的建议值
     effective_cpc = int(chars_per_chapter) if chars_per_chapter and int(chars_per_chapter) > 0 else get_preset_chars_per_chapter(prompt_preset_id)
-    # 按每章字数 + 预期总字数推算全书规模（纯代码，零 token）
     scale = plan_book_scale(int(expected_total_words or 0), effective_cpc)
 
-    # 采纳的简纲作为约束并入 human_idea，让完整世界观生成不偏离预览
     effective_idea = human_idea.strip()
     if isinstance(adopted_concept, dict) and adopted_concept:
         effective_idea = _merge_concept_into_idea(effective_idea, adopted_concept)
@@ -298,7 +329,6 @@ def create_book_with_initialization(
         main_story_goal=main_story_goal.strip(),
         prompt_preset_id=prompt_preset_id,
     )
-    # 先写入书籍规模，使初始化阶段 arc_director 规划第一卷时能读到本卷目标章数
     _save_book_meta(
         loop.book_dir,
         {
@@ -315,21 +345,100 @@ def create_book_with_initialization(
         },
     )
 
-    return _capture_action(
-        lambda: {
+    def _do():
+        # 必须在书籍绑定的 prompt 预设上下文内生成世界观，否则 load_prompt_config 会回退 default 预设，
+        # 产出 default 结构（只有 business_analysis+novel_setting，缺 commercial_packaging/outline/character_cards），
+        # 导致审核页书名候选、分卷剧情读取不到、per_volume_targets 落空。
+        # 同时包 use_llm_log_context，让世界观生成+审核的 LLM 调用落 llm_runs（否则这步不可回看评分）。
+        from utils.llm_logging import use_llm_log_context
+        with use_prompt_preset(prompt_preset_id or DEFAULT_PROMPT_PRESET_ID), use_llm_log_context(loop.book_dir, "create_world"):
+            run_world_only(loop)  # 落盘 world_setting + 按大纲重算 per_volume_targets
+        world_setting = load_json_file(loop.book_dir / "world_setting.json", {})
+        return {
             "book_dir": str(loop.book_dir),
-            "initialized": _initialize_loop(loop),
             "title": detect_book_title(loop.book_dir),
-            "main_story_goal": loop.main_story_goal,
             "prompt_preset_id": prompt_preset_id,
+            "world_setting": world_setting,
             "scale": scale,
-        },
-        message=(
-            f"书籍已创建并完成初始化。全书约 {scale['total_chapters']} 章（每章约 "
-            f"{scale['chars_per_chapter']} 字）；分卷数以「总览」页展示的剧情大纲为准。"
-        ),
+        }
+
+    return _capture_action(
+        _do,
+        message=f"世界观与分卷剧情已生成（全书约 {scale['total_chapters']} 章）。请审核/编辑分卷剧情后确认。",
         log_callback=log_callback,
     )
+
+
+def _recompute_per_volume_targets(book_path: Path) -> list[int]:
+    """按当前 world_setting.outline 的分卷 + book_meta.total_chapters 重算每卷章数预算，写回 book_meta。
+    供确认建卷、以及产物编辑保存分卷剧情后调用。返回重算后的 per_volume_targets。"""
+    world_setting = load_json_file(book_path / "world_setting.json", {})
+    meta = _load_book_meta(book_path)
+    try:
+        total_chapters = int(meta.get("total_chapters") or 0)
+    except (TypeError, ValueError):
+        total_chapters = 0
+    targets = per_volume_targets_from_outline(world_setting, total_chapters)
+    vol_count = volume_count_from_outline(world_setting)
+    updates: dict[str, Any] = {"per_volume_targets": targets}
+    if vol_count > 0:
+        updates["volume_count"] = vol_count
+    _save_book_meta(book_path, updates)
+    return targets
+
+
+def finalize_book_setup(
+    book_dir: str | Path,
+    edited_world_setting_json: str | None = None,
+    prompt_preset_id: str = "",
+    log_callback: Callable[[str], None] | None = None,
+) -> ActionResult:
+    """建书拆步②：（可选）写回编辑后的 world_setting → 重算 per_volume_targets → 生成元素+第一卷。"""
+    book_path = Path(book_dir)
+    meta = _load_book_meta(book_path)
+    preset = prompt_preset_id or str(meta.get("prompt_preset_id") or DEFAULT_PROMPT_PRESET_ID)
+    goal = str(meta.get("main_story_goal", "")).strip()
+
+    if edited_world_setting_json is not None and edited_world_setting_json.strip():
+        parsed = json.loads(edited_world_setting_json)
+        if not isinstance(parsed, dict):
+            raise ValueError("world_setting 必须是 JSON 对象")
+        write_json_file(book_path / "world_setting.json", parsed)
+
+    targets = _recompute_per_volume_targets(book_path)
+
+    def _do():
+        loop = MainLoop(book_dir_path=str(book_path), main_story_goal=goal, prompt_preset_id=preset)
+        # loop 以"已存在书籍"加载，is_existing_book=True；直接调子流程（不走 run_initialization 早退）
+        with use_prompt_preset(preset):
+            from utils.llm_logging import use_llm_log_context
+            with use_llm_log_context(book_path, "finalize_setup"):
+                run_elements_and_first_volume(loop)
+        return {
+            "book_dir": str(book_path),
+            "title": detect_book_title(book_path),
+            "prompt_preset_id": preset,
+            "per_volume_targets": targets,
+        }
+
+    msg = f"已生成初始元素与第一卷粗纲。全书 {len(targets)} 卷，各卷章数预算 {targets}。" if targets else "已生成初始元素与第一卷粗纲。"
+    return _capture_action(_do, message=msg, log_callback=log_callback)
+
+
+def save_world_outline_edit(book_dir: str | Path, edited_world_setting_json: str) -> ActionResult:
+    """审核页「保存修改」：写回编辑后的 world_setting.json 并重算 per_volume_targets。"""
+    book_path = Path(book_dir)
+
+    def _do():
+        parsed = json.loads(edited_world_setting_json)
+        if not isinstance(parsed, dict):
+            raise ValueError("world_setting 必须是 JSON 对象")
+        write_json_file(book_path / "world_setting.json", parsed)
+        targets = _recompute_per_volume_targets(book_path)
+        return {"book_dir": str(book_path), "per_volume_targets": targets, "world_setting": parsed}
+
+    return _capture_action(_do, message="分卷剧情修改已保存，章数预算已重算。")
+
 
 
 def _merge_concept_into_idea(human_idea: str, concept: dict[str, Any]) -> str:
@@ -625,28 +734,54 @@ def _regenerate_plot_arc(book_path: Path, relative_path: str, prompt_preset_id: 
 
     story_memory, lore_records = _rebuild_story_memory_before_chapter(book_path, volume_num, start_chapter)
     story_history = story_context_for_plot(story_memory)
-    volume_progress = build_volume_progress(volume_plan, start_chapter)
+    volume_progress = build_volume_progress(volume_plan, start_chapter, target_chapters=int((volume_plan or {}).get("target_chapters") or 0) or None)
 
     print(f"正在重生成第 {volume_num} 卷第 {start_chapter} 章起的剧情大纲...")
+    from workflows.chapter_pipeline import review_plot_arc
+    plot_result: dict = {}
+    plot_arc: list = []
+    feedback_text = ""
+    passed = False
     with use_prompt_preset(prompt_preset_id):
-        plot_result = PlotEngineer(
-            world_setting=novel_setting,
-            db_state=db_state,
-            story_history=story_history,
-            volume_plan=volume_plan,
-            volume_progress=volume_progress,
-            current_chapter_num=start_chapter,
-        ).run()
+        for attempt in range(3):
+            plot_result = PlotEngineer(
+                world_setting=novel_setting,
+                db_state=db_state,
+                story_history=story_history,
+                volume_plan=volume_plan,
+                volume_progress=volume_progress,
+                current_chapter_num=start_chapter,
+                review_feedback=feedback_text,
+            ).run()
+            if not isinstance(plot_result, dict):
+                raise ValueError("PlotEngineer 必须返回 JSON 对象")
+            plot_arc = plot_result.get("plot_arc") or []
+            if not plot_arc:
+                feedback_text = "上一版细纲为空，请重新生成完整细纲。"
+                print(f"⚠ 细纲为空，重试 {attempt + 1}/3")
+                continue
+            for i, entry in enumerate(plot_arc):
+                if isinstance(entry, dict):
+                    entry["chapter_num"] = start_chapter + i
+            # 补审核：毒舌书评人 + 连贯性守门员（审整批）
+            passed, feedback_text = review_plot_arc(
+                plot_result,
+                novel_setting=novel_setting,
+                db_state=db_state,
+                world_setting=world_setting,
+                volume_plan=volume_plan,
+                volume_progress=volume_progress,
+                story_history=story_history,
+                genre=resolve_book_genre(world_setting),
+            )
+            if passed:
+                break
+            print(f"⚠ 重生成细纲审核未通过，重试 {attempt + 1}/3：{feedback_text[:120]}")
 
-    if not isinstance(plot_result, dict):
-        raise ValueError("PlotEngineer 必须返回 JSON 对象")
-    plot_arc = plot_result.get("plot_arc") or []
     if not plot_arc:
         raise ValueError("PlotEngineer 返回了空大纲")
-
-    for i, entry in enumerate(plot_arc):
-        if isinstance(entry, dict):
-            entry["chapter_num"] = start_chapter + i
+    if not passed:
+        raise RuntimeError(f"细纲重生成失败：审核 3 次未通过。最后反馈：{feedback_text[:200]}")
 
     # 覆盖写盘前保留旧文件里作者已审定的细纲（user_override），防止重生成时静默丢失
     old_plot = load_json_file(plot_file, {})
@@ -800,6 +935,8 @@ def _regenerate_chapter_markdown(book_path: Path, relative_path: str, prompt_pre
     if user_override:
         plot_data_for_draft["author_approved_outline"] = user_override
         print("✓ 检测到作者审定版细纲，重生成将严格按此细纲创作")
+    # 审核视图与生成对象对齐：有 override 时审核也必须看到它，否则拿旧 plot_points 校验新正文（见修复项 C2）。
+    review_outline = {**chapter_outline, "author_approved_outline": user_override} if user_override else chapter_outline
 
     print(f"正在重生成第 {volume_num} 卷第 {chapter_num} 章...")
     later_chapters = [
@@ -843,7 +980,7 @@ def _regenerate_chapter_markdown(book_path: Path, relative_path: str, prompt_pre
                 genre=resolve_book_genre(world_setting),
                 content_to_review=raw_text,
                 context_payload={
-                    "chapter_outline": chapter_outline,
+                    "chapter_outline": review_outline,
                     "plot_analysis": plot_analysis,
                     "plot_data": plot_data,
                     "story_context": story_history_for_draft,
@@ -889,7 +1026,7 @@ def _regenerate_chapter_markdown(book_path: Path, relative_path: str, prompt_pre
         try:
             resynced = _resync_last_chapter_artifacts(
                 book_path, volume_num, chapter_num, chapter_title, raw_text,
-                chapter_outline, novel_setting, prompt_preset_id,
+                review_outline, novel_setting, prompt_preset_id,
             )
         except Exception as e:
             print(f"⚠ 最后一章回写 lore/记忆/数据库失败，正文已保存但状态未同步：{e}")
@@ -1585,6 +1722,250 @@ def _volume_count(book_dir: str | Path) -> int:
         if (identity := parse_chapter_identity(chapter_file))
     }
     return max(volume_plan_count, len(chapter_volumes))
+
+
+# ─── 卷粗纲：审核（冲突点密度 vs 章数）与重生成 ──────────────────────────────
+
+def _volume_conflict_stats(volume_plan: dict[str, Any]) -> dict[str, Any]:
+    """统计卷粗纲的冲突点密度并判断能否支撑本卷章数。
+    判据：冲突点数 × 每点约2.5章 覆盖到目标章数的八成即算够。"""
+    roadmap = volume_plan.get("roadmap", []) if isinstance(volume_plan, dict) else []
+    conflict_count = 0
+    est_total = 0
+    for stage in roadmap:
+        if not isinstance(stage, dict):
+            continue
+        for c in stage.get("conflicts", []) or []:
+            if isinstance(c, dict):
+                conflict_count += 1
+                try:
+                    est_total += int(c.get("est_chapters") or 0)
+                except (TypeError, ValueError):
+                    pass
+    try:
+        target_chapters = int(volume_plan.get("target_chapters") or 0)
+    except (TypeError, ValueError):
+        target_chapters = 0
+    supports = bool(target_chapters) and (conflict_count * 2.5 >= target_chapters * 0.8)
+    return {
+        "conflict_count": conflict_count,
+        "est_chapters_total": est_total,
+        "target_chapters": target_chapters,
+        "supports": supports,
+    }
+
+
+def _current_volume_plan_file(book_path: Path, volume_num: int | None) -> tuple[int, Path | None]:
+    """定位要审核的卷计划文件；volume_num 省略时用 MainLoop 恢复的当前卷。"""
+    if volume_num is None:
+        loop = MainLoop(book_dir_path=str(book_path))
+        volume_num = loop.current_volume_num
+    for vf in list_volume_plan_files(book_path):
+        if parse_volume_plan_number(vf) == volume_num:
+            return volume_num, vf
+    return volume_num, None
+
+
+def _book_total_volumes(book_path: Path) -> int:
+    """全书卷数：优先 book_meta.volume_count，回退 outline 卷数，再回退已生成的卷计划文件数。"""
+    meta = _load_book_meta(book_path)
+    try:
+        vc = int(meta.get("volume_count") or 0)
+    except (TypeError, ValueError):
+        vc = 0
+    if vc > 0:
+        return vc
+    vc = volume_count_from_outline(load_json_file(book_path / "world_setting.json", {}))
+    if vc > 0:
+        return vc
+    return len(list_volume_plan_files(book_path))
+
+
+def _approved_volumes(book_path: Path) -> list[int]:
+    meta = _load_book_meta(book_path)
+    raw = meta.get("approved_volumes")
+    out: list[int] = []
+    for v in raw or []:
+        try:
+            out.append(int(v))
+        except (TypeError, ValueError):
+            continue
+    return sorted(set(out))
+
+
+def mark_volume_approved(book_dir: str | Path, volume_num: int, approved: bool = True) -> ActionResult:
+    """标记/撤销某卷「粗纲审核通过」，写入 book_meta.approved_volumes。"""
+    book_path = Path(book_dir)
+
+    def _do():
+        cur = set(_approved_volumes(book_path))
+        if approved:
+            cur.add(int(volume_num))
+        else:
+            cur.discard(int(volume_num))
+        _save_book_meta(book_path, {"approved_volumes": sorted(cur)})
+        return {"volume_num": volume_num, "approved": approved, "approved_volumes": sorted(cur)}
+
+    return _capture_action(_do, message=("已标记本卷审核通过。" if approved else "已撤销本卷审核通过。"))
+
+
+def all_volumes_approved(book_dir: str | Path) -> bool:
+    """全书每一卷都已生成粗纲(volume_N_plan)且都在 approved_volumes 里，
+    且【初始元素已建（db 有 protagonist）】，才算可以开始生成章节。
+
+    加"元素已建"前提是为堵死一个顺序 bug：逐卷预审允许先审卷计划、后建元素；
+    若此时闸口只看卷计划审核状态就放行章节/细纲生成，PlotEngineer 会在空 db 下
+    自造语义 ID（female_lead 等），与后来建的真实 ID（char_mc_01）对不上，触发补元素死循环。"""
+    book_path = Path(book_dir)
+    total = _book_total_volumes(book_path)
+    if total <= 0:
+        return False
+    approved = set(_approved_volumes(book_path))
+    generated = {parse_volume_plan_number(vf) for vf in list_volume_plan_files(book_path)}
+    for n in range(1, total + 1):
+        if n not in generated or n not in approved:
+            return False
+    # 元素未建（db 无主角）时不放行：细纲/正文都需要真实角色/地点 ID
+    try:
+        protagonist = get_database_for_book(book_path).get_state().get("protagonist", {}) or {}
+        if not str(protagonist.get("id", "")).strip():
+            return False
+    except Exception:
+        return False
+    return True
+
+
+def list_volume_outlines(book_dir: str | Path) -> dict[str, Any]:
+    """全书逐卷粗纲概览：每卷是否已生成、冲突统计、是否已审核通过；及总进度。"""
+    book_path = Path(book_dir)
+    total = _book_total_volumes(book_path)
+    approved = set(_approved_volumes(book_path))
+    world_setting = load_json_file(book_path / "world_setting.json", {})
+    plan_files = {parse_volume_plan_number(vf): vf for vf in list_volume_plan_files(book_path)}
+
+    volumes: list[dict[str, Any]] = []
+    for n in range(1, max(total, 1) + 1):
+        vf = plan_files.get(n)
+        plan = load_json_file(vf, {}) if vf else {}
+        generated = bool(vf and isinstance(plan, dict) and plan)
+        stats = _volume_conflict_stats(plan) if generated else {"conflict_count": 0, "target_chapters": 0, "supports": False, "est_chapters_total": 0}
+        vo = volume_outline_for(world_setting, n)
+        volumes.append({
+            "volume_num": n,
+            "title": (plan.get("volume_title") if generated else "") or vo.get("title", ""),
+            "generated": generated,
+            "approved": n in approved,
+            "stats": stats,
+            "plan": plan if generated else {},
+            "plan_json": json.dumps(plan, ensure_ascii=False, indent=2) if generated else "",
+        })
+    approved_count = sum(1 for v in volumes if v["approved"] and v["generated"])
+    return {
+        "total_volumes": total,
+        "approved_count": approved_count,
+        "all_approved": all_volumes_approved(book_path),
+        "volumes": volumes,
+    }
+
+
+def get_volume_outline_preview(book_dir: str | Path, volume_num: int | None = None) -> ActionResult:
+    """读取某卷粗纲，返回格式化文本 + 冲突点密度统计（供审核页判断能否支撑篇幅）。"""
+    book_path = Path(book_dir)
+
+    def _do():
+        vnum, vf = _current_volume_plan_file(book_path, volume_num)
+        if vf is None or not vf.exists():
+            raise ValueError(f"未找到第 {vnum} 卷的粗纲文件，请先「重新生成粗纲」。")
+        plan = load_json_file(vf, {})
+        if not isinstance(plan, dict):
+            raise ValueError(f"{vf.name} 内容不是有效 JSON 对象")
+        stats = _volume_conflict_stats(plan)
+        return {
+            "volume_num": vnum,
+            "file": vf.name,
+            "plan": plan,
+            "plan_json": json.dumps(plan, ensure_ascii=False, indent=2),
+            "stats": stats,
+        }
+
+    return _capture_action(_do, message="卷粗纲已加载。")
+
+
+def save_volume_outline(book_dir: str | Path, volume_num: int, edited_json: str) -> ActionResult:
+    """把编辑后的卷粗纲写回 volume_N_plan.json（JSON 校验）。"""
+    book_path = Path(book_dir)
+
+    def _do():
+        _vnum, vf = _current_volume_plan_file(book_path, volume_num)
+        if vf is None:
+            raise ValueError(f"未找到第 {volume_num} 卷的粗纲文件")
+        parsed = json.loads(edited_json)
+        if not isinstance(parsed, dict):
+            raise ValueError("卷粗纲必须是 JSON 对象")
+        write_json_file(vf, parsed)
+        # 改了粗纲必须重审：撤销该卷的审核通过标记
+        cur = set(_approved_volumes(book_path))
+        if volume_num in cur:
+            cur.discard(int(volume_num))
+            _save_book_meta(book_path, {"approved_volumes": sorted(cur)})
+        print(f"✓ 第{volume_num}卷粗纲修改已保存: {vf.name}（已撤销审核通过，需重新审核）")
+        return {"volume_num": volume_num, "file": vf.name, "stats": _volume_conflict_stats(parsed)}
+
+    return _capture_action(_do, message="卷粗纲修改已保存。")
+
+
+def regenerate_volume_outline(
+    book_dir: str | Path,
+    volume_num: int | None = None,
+    prompt_preset_id: str = "",
+    log_callback: Callable[[str], None] | None = None,
+) -> ActionResult:
+    """重跑 arc_director 生成当前卷粗纲并覆盖落盘（复用 ArcDirector + 本卷目标章数）。"""
+    from agents import ArcDirector
+
+    book_path = Path(book_dir)
+    meta = _load_book_meta(book_path)
+    preset = prompt_preset_id or str(meta.get("prompt_preset_id") or DEFAULT_PROMPT_PRESET_ID)
+    goal = str(meta.get("main_story_goal", "")).strip()
+
+    def _do():
+        loop = MainLoop(book_dir_path=str(book_path), main_story_goal=goal, prompt_preset_id=preset)
+        vnum = volume_num if volume_num is not None else loop.current_volume_num
+        world_setting = load_json_file(book_path / "world_setting.json", {})
+        if not isinstance(world_setting, dict) or not world_setting:
+            raise ValueError("缺少 world_setting.json，无法重生成卷粗纲")
+        novel_setting = world_setting.get("novel_setting", {})
+        prev_summary = str(loop.story_memory.get("running_summary", "")) if isinstance(loop.story_memory, dict) else ""
+        print(f"正在重生成第 {vnum} 卷粗纲...")
+        with use_prompt_preset(preset):
+            result = ArcDirector(
+                world_setting=novel_setting,
+                db_state=loop.db.get_state(),
+                main_story_goal=goal or loop.main_story_goal,
+                previous_volume_summary=prev_summary,
+                volume_num=vnum,
+                target_chapters=loop._target_chapters_for_volume(vnum),
+                volume_outline=volume_outline_for(world_setting, vnum),
+            ).run()
+        if not isinstance(result, dict):
+            raise ValueError("ArcDirector 必须返回 JSON 对象")
+        vf = book_path / f"volume_{vnum}_plan.json"
+        write_json_file(vf, result)
+        # 重生成的粗纲需重新审核：撤销该卷审核通过标记
+        cur = set(_approved_volumes(book_path))
+        if vnum in cur:
+            cur.discard(int(vnum))
+            _save_book_meta(book_path, {"approved_volumes": sorted(cur)})
+        print(f"✓ 第{vnum}卷粗纲已重生成: {vf.name}")
+        return {
+            "volume_num": vnum,
+            "file": vf.name,
+            "plan": result,
+            "plan_json": json.dumps(result, ensure_ascii=False, indent=2),
+            "stats": _volume_conflict_stats(result),
+        }
+
+    return _capture_action(_do, message="卷粗纲已重生成。", log_callback=log_callback)
 
 
 # ─── 细化大纲：预览与带细纲生成 ────────────────────────────────────────────────

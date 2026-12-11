@@ -24,6 +24,7 @@ class ArcDirector:
         volume_num: int,
         review_feedback: str = "",
         target_chapters: int = 0,
+        volume_outline: dict | None = None,
     ):
         self.world_setting = world_setting
         self.db_state = db_state
@@ -32,6 +33,7 @@ class ArcDirector:
         self.volume_num = volume_num
         self.review_feedback = review_feedback
         self.target_chapters = int(target_chapters or 0)
+        self.volume_outline = volume_outline or {}
 
         self.system_prompt = load_prompt_config("arc_director_prompt", "system")
         prepare_data = {
@@ -41,6 +43,7 @@ class ArcDirector:
             "previous_volume_summary": self.previous_volume_summary,
             "volume_num": self.volume_num,
             "target_chapters": self.target_chapters or "（未指定：请你按本卷 roadmap 阶段数与剧情量自行决定本卷章数，写进 target_chapters）",
+            "volume_outline": _to_pretty_json(self.volume_outline) if self.volume_outline else "（总纲未提供本卷已定剧情，请依据 world_setting 与主线目标规划本卷）",
             "review_feedback": self.review_feedback,
         }
         self.user_prompt = load_prompt_config("arc_director_prompt", "user", **prepare_data)
